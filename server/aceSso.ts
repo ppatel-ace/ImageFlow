@@ -5,6 +5,12 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import type { Request, Response, NextFunction, Express } from "express";
 import { isSsoEnabled } from "./env";
+import {
+  authorizeAzurePrincipal,
+  readPrincipalHeader,
+  resolveAuthMode,
+  type AzurePrincipal,
+} from "./azureAppServiceAuth";
 
 export type AceAppSlug = "imageflow";
 
@@ -214,8 +220,36 @@ export function tryAceSsoFromRequest(
   return payload;
 }
 
+function applyAzurePrincipal(req: AceAuthRequest, principal: AzurePrincipal, app: AceAppSlug): void {
+  req.aceSsoUser = {
+    id: principal.objectId,
+    sub: principal.objectId,
+    email: principal.email || "",
+    name: principal.name || "",
+    groups: principal.groups,
+    apps: [app],
+  };
+}
+
 export function requireAceSsoApp(app: AceAppSlug) {
   return (req: AceAuthRequest, res: Response, next: NextFunction): void => {
+    let mode: ReturnType<typeof resolveAuthMode>;
+    try {
+      mode = resolveAuthMode();
+    } catch {
+      res.status(500).json({ error: "Invalid AUTH_MODE" });
+      return;
+    }
+    if (mode === "azure-app-service") {
+      const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      applyAzurePrincipal(req, result.principal, app);
+      next();
+      return;
+    }
     if (!isSsoEnabled()) {
       req.aceSsoUser = {
         id: "local-dev",
@@ -279,9 +313,26 @@ function isPublicStaticPath(pathname: string): boolean {
  */
 export function requireAceSsoSpa(app: AceAppSlug) {
   return (req: AceAuthRequest, res: Response, next: NextFunction): void => {
-    if (req.path.startsWith("/api/") || req.path === "/health") return next();
+    if (req.path.startsWith("/api/") || req.path === "/health" || req.path.startsWith("/health/")) return next();
     if (isPublicStaticPath(req.path)) return next();
     if (req.method !== "GET" && req.method !== "HEAD") return next();
+
+    let mode: ReturnType<typeof resolveAuthMode> = "legacy";
+    try {
+      mode = resolveAuthMode();
+    } catch {
+      res.status(500).send("Invalid AUTH_MODE");
+      return;
+    }
+    if (mode === "azure-app-service") {
+      const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
+      if (!result.ok) {
+        res.status(401).send("Sign-in required");
+        return;
+      }
+      applyAzurePrincipal(req, result.principal, app);
+      return next();
+    }
 
     if (!isSsoEnabled()) {
       return next();
@@ -334,6 +385,33 @@ export function registerAceSsoRoutes(app: Express, appSlug: AceAppSlug = "imagef
   });
 
   app.get("/api/auth/sso/session", (req: AceAuthRequest, res) => {
+    let mode: ReturnType<typeof resolveAuthMode> = "legacy";
+    try {
+      mode = resolveAuthMode();
+    } catch {
+      res.status(500).json({ error: "Invalid AUTH_MODE" });
+      return;
+    }
+    if (mode === "azure-app-service") {
+      const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
+      if (!result.ok) {
+        res.status(result.status).json({ authenticated: false, error: result.error });
+        return;
+      }
+      res.json({
+        authenticated: true,
+        via: "azure-app-service",
+        ssoEnabled: false,
+        user: {
+          id: result.principal.objectId,
+          email: result.principal.email,
+          name: result.principal.name,
+          groups: result.principal.groups,
+          apps: [appSlug],
+        },
+      });
+      return;
+    }
     if (!isSsoEnabled()) {
       return res.json({
         authenticated: true,

@@ -135,7 +135,17 @@ function buildClientAssertion(tokenUrl: string, clientId: string): string {
   return `${data}.${signature}`;
 }
 
+export function sharePointUsesManagedIdentity(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = (env.SHAREPOINT_AUTH_MODE || "").trim().toLowerCase();
+  return raw === "managed-identity" || raw === "managed_identity";
+}
+
 export function sharePointCredentialsPresent(): boolean {
+  if (sharePointUsesManagedIdentity()) {
+    // Opt-in only. An unset ENABLE_SHAREPOINT stays off in production.
+    const flag = process.env.ENABLE_SHAREPOINT?.trim().toLowerCase();
+    return flag === "1" || flag === "true" || flag === "on" || flag === "yes";
+  }
   return Boolean(
     process.env.AZURE_TENANT_ID?.trim() &&
       process.env.AZURE_CLIENT_ID?.trim() &&
@@ -150,7 +160,8 @@ export function isSharePointIntegrationEnabled(): boolean {
   return isIntegrationEnabled("ENABLE_SHAREPOINT", sharePointCredentialsPresent());
 }
 
-export function getAzureCredentialMode(): "secret" | "certificate" | "none" {
+export function getAzureCredentialMode(): "secret" | "certificate" | "managed-identity" | "none" {
+  if (sharePointUsesManagedIdentity()) return "managed-identity";
   const secret = process.env.AZURE_CLIENT_SECRET?.trim();
   const secretLooksLikeGuidOnly =
     !!secret &&
@@ -214,6 +225,21 @@ async function getAccessToken(scope: string = GRAPH_SCOPE): Promise<string> {
   const cached = tokenCaches.get(scope);
   if (cached && cached.expiresAt > Date.now() + 60_000) {
     return cached.accessToken;
+  }
+
+  if (sharePointUsesManagedIdentity()) {
+    const { DefaultAzureCredential } = await import("@azure/identity");
+    const authorityHost = process.env.AZURE_AUTHORITY_HOST?.trim() || "https://login.microsoftonline.us";
+    const credential = new DefaultAzureCredential({ authorityHost });
+    const result = await credential.getToken(scope);
+    if (!result?.token) {
+      throw new Error("Managed identity did not return a Graph token");
+    }
+    tokenCaches.set(scope, {
+      accessToken: result.token,
+      expiresAt: result.expiresOnTimestamp,
+    });
+    return result.token;
   }
 
   const tenantId = requireEnv("AZURE_TENANT_ID");
@@ -1290,7 +1316,7 @@ export function getSharePointEnvStatus(): {
   azureClientSet: boolean;
   azureSecretSet: boolean;
   azureCertSet: boolean;
-  azureCredentialMode: "secret" | "certificate" | "none";
+  azureCredentialMode: "secret" | "certificate" | "managed-identity" | "none";
   siteIdSet: boolean;
   siteHostname: string;
   sitePath: string;
@@ -1313,7 +1339,7 @@ export async function probeSharePointAccess(options?: {
   uploadTest?: boolean;
 }): Promise<{
   ok: boolean;
-  credentialMode: "secret" | "certificate" | "none";
+  credentialMode: "secret" | "certificate" | "managed-identity" | "none";
   siteId?: string;
   driveId?: string;
   uploadPath?: string;
