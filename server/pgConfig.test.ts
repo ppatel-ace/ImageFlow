@@ -40,6 +40,12 @@ test("PGSSLMODE require, verify-ca, and verify-full validate certificates", () =
   assert.equal(typeof verifyFull === "object" && verifyFull.servername, "db.example");
   const requireMode = buildSslConfig("require", "db.example", {});
   assert.equal(typeof requireMode === "object" && requireMode.servername, "db.example");
+  assert.doesNotThrow(() =>
+    buildSslConfig("verify-full", "db.example", {
+      NODE_ENV: "production",
+      PGSSLROOTCERT: "/no/such/imageflow-ca.pem",
+    }),
+  );
 });
 
 test("unset PGSSLMODE defaults to verify-full only for Azure Database hosts in production", () => {
