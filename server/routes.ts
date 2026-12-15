@@ -2,7 +2,10 @@ import type { Express } from "express";
 import { createServer, type Server } from "http";
 import multer from "multer";
 import { checkForNewExcelFile, isExcelSyncAvailable } from "./excelSync";
-import { uploadFileToSharePoint } from "./sharepoint";
+import { isExcelSftpIntegrationEnabled } from "./sftpImport";
+import { isSharePointIntegrationEnabled, uploadFileToSharePoint } from "./sharepoint";
+import { IntegrationDisabledError, integrationDisabledPayload } from "./integrations";
+import { SchemaValidationError } from "./schemaBootstrap";
 import {
   getAllWorkOrders,
   reloadExcelData,
@@ -27,7 +30,7 @@ import {
   startOrResume,
   startScan,
 } from "./driveMigration";
-import { getDriveReaderStatus, parseDriveFolderId } from "./googleDriveReader";
+import { getDriveReaderStatus, isGoogleDriveIntegrationEnabled, parseDriveFolderId } from "./googleDriveReader";
 import { deleteManualPart, listPartOptions, recordManualPartSafely } from "./partOverrides";
 import {
   CustomWorkOrderError,
@@ -252,8 +255,15 @@ async function resolveUploadMeta(body: Record<string, unknown>): Promise<Resolve
 
 function customWorkOrderError(res: any, error: any) {
   if (error instanceof CustomWorkOrderError) return res.status(error.status).json({ error: error.message });
+  if (error instanceof SchemaValidationError) {
+    return res.status(503).json({ error: error.message, missing: error.missing });
+  }
   console.error("[custom-wo] request failed:", error);
   res.status(500).json({ error: error?.message || String(error) });
+}
+
+function sendIntegrationDisabled(res: any, integration: string, message: string) {
+  return res.status(503).json(integrationDisabledPayload(integration, message));
 }
 
 /** If WO cache is empty but SFTP is configured, pull Excel once before answering. */
@@ -326,6 +336,9 @@ async function handleImageUpload(req: AceAuthRequest, res: any) {
     res.locals.auditRecord = { type: "upload", label: fileName };
     res.json(result);
   } catch (error: any) {
+    if (error instanceof IntegrationDisabledError) {
+      return sendIntegrationDisabled(res, error.integration, error.message);
+    }
     console.error("SharePoint upload error:", error);
 
     const msg: string = error.message || "";
@@ -449,6 +462,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/upload/checkin-sweep", requireImageflow, (req: AceAuthRequest, res) => {
     if (!isImageflowAdmin(req)) return res.status(403).json({ error: "Admin only" });
     if (!isDatabaseConfigured()) return res.status(503).json({ error: "DATABASE_URL not set" });
+    if (!isSharePointIntegrationEnabled()) {
+      return sendIntegrationDisabled(res, "sharepoint", "SharePoint is disabled");
+    }
     const mode = String(req.query.mode || req.body?.mode || "recent") === "full" ? "full" : "recent";
     void runCheckinSweep(mode);
     res.status(202).json({ started: true, mode, lastSweep: getUploadWorkerStatus().lastSweep });
@@ -466,7 +482,28 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
     return true;
   };
+  const migrationIntegrationsReady = (res: any): boolean => {
+    if (!isGoogleDriveIntegrationEnabled()) {
+      sendIntegrationDisabled(
+        res,
+        "google-drive",
+        "Google Drive is disabled. The Replit connector does not run in Azure. Set GOOGLE_SERVICE_ACCOUNT_JSON for the migration.",
+      );
+      return false;
+    }
+    if (!isSharePointIntegrationEnabled()) {
+      sendIntegrationDisabled(res, "sharepoint", "SharePoint is disabled");
+      return false;
+    }
+    return true;
+  };
   const migrationError = (res: any, error: any) => {
+    if (error instanceof IntegrationDisabledError) {
+      return sendIntegrationDisabled(res, error.integration, error.message);
+    }
+    if (error instanceof SchemaValidationError) {
+      return res.status(503).json({ error: error.message, missing: error.missing });
+    }
     if (error instanceof MigrationConflictError) return res.status(409).json({ error: error.message });
     console.error("[migration] request failed:", error);
     res.status(500).json({ error: error?.message || String(error) });
@@ -474,6 +511,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.get("/api/admin/drive-migration", requireImageflow, async (req: AceAuthRequest, res) => {
     if (!isImageflowAdmin(req)) return res.status(403).json({ error: "Admin only" });
+    if (!migrationIntegrationsReady(res)) return;
     try {
       res.json(await getMigrationOverview());
     } catch (error) {
@@ -483,6 +521,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/admin/drive-migration/scan", requireImageflow, async (req: AceAuthRequest, res) => {
     if (!requireMigrationAdmin(req, res)) return;
+    if (!migrationIntegrationsReady(res)) return;
     if (!getDriveReaderStatus().configured) {
       return res.status(400).json({ error: "GOOGLE_SERVICE_ACCOUNT_JSON is not configured on the server." });
     }
@@ -501,6 +540,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/admin/drive-migration/start", requireImageflow, async (req: AceAuthRequest, res) => {
     if (!requireMigrationAdmin(req, res)) return;
+    if (!migrationIntegrationsReady(res)) return;
     try {
       res.json(await startOrResume());
     } catch (error) {
@@ -510,6 +550,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/admin/drive-migration/pause", requireImageflow, async (req: AceAuthRequest, res) => {
     if (!requireMigrationAdmin(req, res)) return;
+    if (!migrationIntegrationsReady(res)) return;
     try {
       await pauseRun();
       res.json({ paused: true });
@@ -520,6 +561,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/admin/drive-migration/retry-failed", requireImageflow, async (req: AceAuthRequest, res) => {
     if (!requireMigrationAdmin(req, res)) return;
+    if (!migrationIntegrationsReady(res)) return;
     try {
       res.json({ retried: await retryFailed() });
     } catch (error) {
@@ -529,6 +571,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.get("/api/admin/drive-migration/items", requireImageflow, async (req: AceAuthRequest, res) => {
     if (!requireMigrationAdmin(req, res)) return;
+    if (!migrationIntegrationsReady(res)) return;
     try {
       res.json(
         await listMigrationItems({
@@ -689,6 +732,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Excel / work-order sync via SFTP (Sage Open Orders dump)
   app.post("/api/check-excel-updates", requireImageflow, async (req, res) => {
+    if (!isExcelSftpIntegrationEnabled()) {
+      return sendIntegrationDisabled(res, "excel-sftp", "Excel SFTP sync is disabled");
+    }
     try {
       const syncResult = await checkForNewExcelFile();
 

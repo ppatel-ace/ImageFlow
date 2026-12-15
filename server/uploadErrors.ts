@@ -1,3 +1,4 @@
+import { IntegrationDisabledError } from "./integrations";
 import { SharePointCheckinError } from "./sharepoint";
 
 /**
@@ -25,6 +26,7 @@ const PERMANENT_PATTERNS = [
 ];
 
 export function classifyUploadError(err: unknown): UploadErrorKind {
+  if (err instanceof IntegrationDisabledError) return "blocked";
   if (err instanceof SharePointCheckinError) return "checkin";
   const message = err instanceof Error ? err.message : String(err);
   if (BLOCKED_PATTERNS.some((re) => re.test(message))) return "blocked";

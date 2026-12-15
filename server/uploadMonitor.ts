@@ -4,6 +4,8 @@
  * so IT hears about it before operators do. Also feeds the /health queue snapshot.
  */
 import { isDatabaseConfigured } from "./db";
+import { isIntegrationEnabled, isJobEnabled } from "./integrations";
+import { acquireJobLock, trackInterval, trackTimeout } from "./jobs";
 import { getUploadQueueHealth, type UploadQueueHealth } from "./uploadJobs";
 import { getUploadWorkerStatus } from "./uploadWorker";
 
@@ -41,9 +43,15 @@ function minutes(sec: number | null): string {
   return sec < 120 ? `${sec}s` : `${Math.round(sec / 60)} min`;
 }
 
+function alertsEnabled(): boolean {
+  const flag = process.env.ENABLE_UPLOAD_ALERTS?.trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+  return isIntegrationEnabled("ENABLE_UPLOAD_ALERTS", Boolean(webhookUrl()));
+}
+
 async function postToTeams(title: string, lines: string[], tone: "attention" | "good"): Promise<void> {
   const url = webhookUrl();
-  if (!url) return;
+  if (!url || !alertsEnabled()) return;
   const text = `**${title}**\n\n${lines.join("\n\n")}`;
   const payload = {
     type: "message",
@@ -141,11 +149,29 @@ async function check(): Promise<void> {
 }
 
 export function startUploadMonitor(): void {
-  if (started || !isDatabaseConfigured()) return;
+  if (started) return;
+  if (!isJobEnabled("ENABLE_UPLOAD_MONITOR")) {
+    console.log("[cron] uploadMonitor disabled");
+    return;
+  }
+  if (!isDatabaseConfigured()) return;
+  void startUploadMonitorLocked();
+}
+
+async function startUploadMonitorLocked(): Promise<void> {
+  if (started) return;
+  const lock = await acquireJobLock("uploadMonitor", 874203204);
+  if (!lock) return;
   started = true;
-  if (!webhookUrl()) {
+  if (!alertsEnabled()) {
+    console.warn("[upload-monitor] upload alerts disabled — queue warnings stay in the container log");
+  } else if (!webhookUrl()) {
     console.warn("[upload-monitor] IMAGEFLOW_ALERT_WEBHOOK not set — alerts only go to the container log");
   }
-  setInterval(() => void check(), CHECK_EVERY_MS).unref();
-  setTimeout(() => void check(), 5_000).unref();
+  const timer = setInterval(() => void check(), CHECK_EVERY_MS);
+  timer.unref();
+  trackInterval(timer);
+  const initial = setTimeout(() => void check(), 5_000);
+  initial.unref();
+  trackTimeout(initial);
 }

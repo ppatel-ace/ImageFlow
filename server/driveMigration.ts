@@ -9,6 +9,9 @@
  */
 import { randomUUID } from "crypto";
 import { getPool, isDatabaseConfigured } from "./db";
+import { isJobEnabled } from "./integrations";
+import { acquireJobLock, isSchedulingStopped } from "./jobs";
+import { assertObjects, DRIVE_MIGRATION_OBJECTS, startupDdlEnabled } from "./schemaBootstrap";
 import {
   DriveApiError,
   FOLDER_MIME,
@@ -71,6 +74,10 @@ export async function ensureMigrationTables(): Promise<void> {
     ensurePromise = (async () => {
       const client = await getPool().connect();
       try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, DRIVE_MIGRATION_OBJECTS);
+          return;
+        }
         await client.query("SELECT pg_advisory_lock($1)", [874203153]);
         try {
           await client.query(`
@@ -410,21 +417,44 @@ let workerActive = false;
 const sweptFolders = new Set<string>();
 
 export function kickMigrationWorker(): void {
-  if (workerActive || !isDatabaseConfigured()) return;
+  if (!isJobEnabled("ENABLE_DRIVE_MIGRATION_WORKER")) return;
+  if (workerActive || !isDatabaseConfigured() || isSchedulingStopped()) return;
   workerActive = true;
-  void workerLoop()
-    .catch((err) => console.error("[migration] worker crashed:", err))
-    .finally(() => {
-      workerActive = false;
-    });
+  void (async () => {
+    const lock = await acquireJobLock("driveMigration", 874203205);
+    if (!lock) return;
+    try {
+      await workerLoop();
+      await lock.release();
+    } catch (err) {
+      console.error("[migration] worker crashed:", err);
+      await lock.release(err);
+    }
+  })().finally(() => {
+    workerActive = false;
+  });
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+  return new Promise((resolve) => {
+    const step = 250;
+    let left = ms;
+    const tick = () => {
+      if (left <= 0 || isSchedulingStopped()) {
+        resolve();
+        return;
+      }
+      const wait = Math.min(step, left);
+      left -= wait;
+      setTimeout(tick, wait);
+    };
+    tick();
+  });
 }
 
 async function workerLoop(): Promise<void> {
   for (;;) {
+    if (isSchedulingStopped()) return;
     const run = (
       await getPool().query<RunRow>(
         `SELECT * FROM imageflow_drive_migration_runs WHERE status = 'running' ORDER BY created_at DESC LIMIT 1`,
@@ -561,6 +591,10 @@ async function processItem(item: ItemRow): Promise<void> {
 
 /** Boot: a scan cannot survive a restart; a running copy resumes. */
 export async function startDriveMigrationWorker(): Promise<void> {
+  if (!isJobEnabled("ENABLE_DRIVE_MIGRATION_WORKER")) {
+    console.log("[cron] driveMigration disabled");
+    return;
+  }
   if (!isDatabaseConfigured()) return;
   try {
     await ensureMigrationTables();

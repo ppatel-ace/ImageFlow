@@ -8,6 +8,7 @@
 
 import { createHash, createSign, randomUUID, X509Certificate } from "crypto";
 import { existsSync, readFileSync } from "fs";
+import { IntegrationDisabledError, isIntegrationEnabled } from "./integrations";
 
 interface TokenCache {
   accessToken: string;
@@ -134,6 +135,21 @@ function buildClientAssertion(tokenUrl: string, clientId: string): string {
   return `${data}.${signature}`;
 }
 
+export function sharePointCredentialsPresent(): boolean {
+  return Boolean(
+    process.env.AZURE_TENANT_ID?.trim() &&
+      process.env.AZURE_CLIENT_ID?.trim() &&
+      getAzureCredentialMode() !== "none",
+  );
+}
+
+/** Explicit false wins. Production leaves SharePoint on only when Graph credentials are set. */
+export function isSharePointIntegrationEnabled(): boolean {
+  const flag = process.env.ENABLE_SHAREPOINT?.trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+  return isIntegrationEnabled("ENABLE_SHAREPOINT", sharePointCredentialsPresent());
+}
+
 export function getAzureCredentialMode(): "secret" | "certificate" | "none" {
   const secret = process.env.AZURE_CLIENT_SECRET?.trim();
   const secretLooksLikeGuidOnly =
@@ -192,6 +208,9 @@ function sitesPermissionHint(status: number, body: string): string {
 }
 
 async function getAccessToken(scope: string = GRAPH_SCOPE): Promise<string> {
+  if (!isSharePointIntegrationEnabled()) {
+    throw new IntegrationDisabledError("sharepoint", "SharePoint is disabled");
+  }
   const cached = tokenCaches.get(scope);
   if (cached && cached.expiresAt > Date.now() + 60_000) {
     return cached.accessToken;

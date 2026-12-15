@@ -1,4 +1,5 @@
 import { ReplitConnectors } from "@replit/connectors-sdk";
+import { IntegrationDisabledError, isIntegrationEnabled } from "./integrations";
 import { writeFileSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -183,7 +184,28 @@ async function ensureFolderPath(connectors: ReplitConnectors, pathParts: string[
 
 // WARNING: Never cache this client.
 // The connectors SDK handles token refresh automatically per request.
+/** Replit identity only. Azure Government does not set these. */
+export function replitConnectorAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.REPL_IDENTITY || env.WEB_REPL_RENEWAL || env.REPL_ID);
+}
+
+/**
+ * Fail closed outside Replit even when ENABLE_EXCEL_DRIVE_SYNC=true.
+ * Azure photo uploads use SharePoint. The one-time migration uses
+ * GOOGLE_SERVICE_ACCOUNT_JSON (server/googleDriveReader.ts), not this connector.
+ */
+export function isReplitGoogleDriveAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!replitConnectorAvailable(env)) return false;
+  return isIntegrationEnabled("ENABLE_EXCEL_DRIVE_SYNC", true, env);
+}
+
 export async function getUncachableGoogleDriveClient(): Promise<ReplitConnectors> {
+  if (!isReplitGoogleDriveAllowed()) {
+    throw new IntegrationDisabledError(
+      "replit-google-drive",
+      "The Replit Google Drive connector is disabled outside Replit. Photo uploads use SharePoint. The Drive migration uses GOOGLE_SERVICE_ACCOUNT_JSON.",
+    );
+  }
   return new ReplitConnectors();
 }
 
@@ -228,14 +250,7 @@ let excelDriveUnavailableLogged = false;
  * skip cleanly unless explicitly enabled or Replit env is present.
  */
 export function isExcelDriveSyncAvailable(): boolean {
-  const flag = process.env.ENABLE_EXCEL_DRIVE_SYNC?.trim().toLowerCase();
-  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") {
-    return false;
-  }
-  if (flag === "1" || flag === "true" || flag === "on" || flag === "yes") {
-    return true;
-  }
-  return Boolean(process.env.REPL_IDENTITY || process.env.WEB_REPL_RENEWAL);
+  return isReplitGoogleDriveAllowed();
 }
 
 function isReplitIdentityError(message: string): boolean {

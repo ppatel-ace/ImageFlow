@@ -3,6 +3,7 @@ import { writeFileSync, mkdirSync, existsSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import type { ExcelCheckResult } from "./excelTypes";
+import { isIntegrationEnabled } from "./integrations";
 
 const DEFAULT_REMOTE_DIRS = ["/mnt/sage", "/mnt/import"];
 /** Matches daily dumps like "Open Order All Qty Only_20260714.xlsx" (spacing/underscore variants OK). */
@@ -13,13 +14,6 @@ interface RemoteExcelFile {
   remotePath: string;
   modifyTime: number;
   size: number;
-}
-
-function envFlagEnabled(name: string): boolean | null {
-  const flag = process.env[name]?.trim().toLowerCase();
-  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
-  if (flag === "1" || flag === "true" || flag === "on" || flag === "yes") return true;
-  return null;
 }
 
 /**
@@ -51,14 +45,24 @@ function resolveSftpPassword(): string | undefined {
   return plain;
 }
 
-export function isExcelSftpSyncAvailable(): boolean {
-  const flag = envFlagEnabled("ENABLE_EXCEL_SFTP_SYNC");
-  if (flag === false) return false;
+function sftpCredentialsPresent(): boolean {
   return Boolean(
     process.env.SFTP_HOST?.trim() &&
       process.env.SFTP_USER?.trim() &&
       resolveSftpPassword(),
   );
+}
+
+/** Explicit false wins. Production leaves this on only when SFTP credentials are set. */
+export function isExcelSftpIntegrationEnabled(): boolean {
+  const flag = process.env.ENABLE_EXCEL_SFTP_SYNC?.trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+  return isIntegrationEnabled("ENABLE_EXCEL_SFTP_SYNC", sftpCredentialsPresent());
+}
+
+export function isExcelSftpSyncAvailable(): boolean {
+  if (!isExcelSftpIntegrationEnabled()) return false;
+  return sftpCredentialsPresent();
 }
 
 /** Safe diagnostics for logs /health — never includes the password. */

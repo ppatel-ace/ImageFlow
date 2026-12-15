@@ -7,6 +7,7 @@
  */
 import { getPool, isDatabaseConfigured } from "./db";
 import { getPartNumbersByWorkOrder } from "./excelParser";
+import { assertObjects, PART_OVERRIDE_OBJECTS, startupDdlEnabled } from "./schemaBootstrap";
 
 export type PartOption = {
   partNumber: string;
@@ -47,6 +48,10 @@ export async function ensurePartOverridesTable(): Promise<void> {
     ensurePromise = (async () => {
       const client = await getPool().connect();
       try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, PART_OVERRIDE_OBJECTS);
+          return;
+        }
         await client.query("SELECT pg_advisory_lock($1)", [874203154]);
         try {
           await client.query(`
