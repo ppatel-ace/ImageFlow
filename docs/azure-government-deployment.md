@@ -158,7 +158,7 @@ The pool receives discrete `host`, `port`, `user`, `database`, `password`, and `
 | `verify-ca` | TLS on, certificate chain validated, hostname check skipped. |
 | `verify-full` | TLS on, certificate chain and hostname validated. |
 
-If `PGSSLMODE` is unset, a `sslmode` query parameter of one of those four values is used. Otherwise production defaults to `verify-full` and every other environment defaults to `disable`.
+If `PGSSLMODE` is unset, a `sslmode` query parameter of one of those four values is used. Otherwise production defaults to `verify-full` only when the host is Azure Database for PostgreSQL (`*.postgres.database.usgovcloudapi.net` or `*.postgres.database.windows.net`). Every other host, including the current Synology/LAN database, defaults to `disable` in every environment so an existing connection string with no `sslmode` keeps working. Set `PGSSLMODE=verify-full` explicitly when moving that database to Azure.
 
 ### Password mode
 

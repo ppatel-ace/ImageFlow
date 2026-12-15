@@ -105,6 +105,15 @@ export function parsePostgresUrl(connectionString: string): ParsedPostgresUrl {
   };
 }
 
+/** Azure Database for PostgreSQL. Other hosts keep the previous no-TLS default. */
+export function isAzureDatabaseHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/\.$/, "");
+  return (
+    normalized.endsWith(".postgres.database.usgovcloudapi.net") ||
+    normalized.endsWith(".postgres.database.windows.net")
+  );
+}
+
 export function resolvePgSslMode(env: NodeJS.ProcessEnv, connectionString: string): PgSslMode {
   const explicit = (env.PGSSLMODE || "").trim().toLowerCase();
   if (explicit) {
@@ -115,9 +124,13 @@ export function resolvePgSslMode(env: NodeJS.ProcessEnv, connectionString: strin
     }
     return explicit as PgSslMode;
   }
-  const fromUrl = parsePostgresUrl(connectionString).sslMode;
-  if (fromUrl) return fromUrl;
-  if ((env.NODE_ENV || "").trim() === "production") return "verify-full";
+  const parsed = parsePostgresUrl(connectionString);
+  if (parsed.sslMode) return parsed.sslMode;
+  // The live apps connect to Synology/LAN Postgres with no sslmode. Forcing
+  // verify-full there rejects the handshake and login cannot read the database.
+  if ((env.NODE_ENV || "").trim() === "production" && isAzureDatabaseHost(parsed.host)) {
+    return "verify-full";
+  }
   return "disable";
 }
 
@@ -127,7 +140,7 @@ export function buildSslConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): false | pg.ConnectionConfig["ssl"] {
   if (mode === "disable") {
-    if ((env.NODE_ENV || "").trim() === "production") {
+    if ((env.NODE_ENV || "").trim() === "production" && (env.PGSSLMODE || "").trim().toLowerCase() === "disable") {
       console.warn("[DB] PGSSLMODE=disable is explicit. TLS is off and certificates are not validated.");
     }
     return false;

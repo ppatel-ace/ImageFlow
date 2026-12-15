@@ -7,6 +7,7 @@ import {
   postgresAuthorityHost,
   postgresTokenScope,
   redactConnectionSecrets,
+  isAzureDatabaseHost,
   resolveDatabaseUrl,
   resolveDatabaseUrlSource,
   resolvePgSslMode,
@@ -41,8 +42,19 @@ test("PGSSLMODE require, verify-ca, and verify-full validate certificates", () =
   assert.equal(typeof requireMode === "object" && requireMode.servername, "db.example");
 });
 
-test("unset PGSSLMODE defaults to verify-full in production and disable otherwise", () => {
+test("unset PGSSLMODE defaults to verify-full only for Azure Database hosts in production", () => {
+  assert.equal(isAzureDatabaseHost("psql-ace-dev.postgres.database.usgovcloudapi.net"), true);
+  assert.equal(isAzureDatabaseHost("db.postgres.database.windows.net"), true);
+  assert.equal(isAzureDatabaseHost("192.2.150.2"), false);
   assert.equal(resolvePgSslMode({ NODE_ENV: "production" }, GOV), "verify-full");
+  assert.equal(
+    resolvePgSslMode({ NODE_ENV: "production" }, "postgresql://app:s3cret@192.2.150.2:2665/ace_jobtrack_db"),
+    "disable",
+  );
+  assert.equal(
+    resolvePgSslMode({ NODE_ENV: "production" }, "postgresql://app:s3cret@db.synology.local:2665/ace"),
+    "disable",
+  );
   assert.equal(resolvePgSslMode({ NODE_ENV: "development" }, GOV), "disable");
   assert.equal(buildSslConfig("disable", "db.example", { NODE_ENV: "development" }), false);
   assert.equal(
