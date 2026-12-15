@@ -33,6 +33,11 @@ function log(message: string, source = "express") {
 }
 
 const app = express();
+// App Gateway and the Portainer proxy both set X-Forwarded-For. TRUST_PROXY=0 turns this off.
+const trustProxy = process.env.TRUST_PROXY?.trim().toLowerCase();
+if (trustProxy !== "0" && trustProxy !== "false" && trustProxy !== "off" && trustProxy !== "no") {
+  app.set("trust proxy", 1);
+}
 // Before SSO and every other middleware. A database outage must not block liveness.
 registerHealthRoutes(app);
 app.use(express.json());
@@ -53,9 +58,6 @@ app.get("/health", (_req, res) => {
       hostSet: sftp.host,
       userSet: sftp.user,
       passwordSet: sftp.password,
-      passwordSource: sftp.passwordSource,
-      passwordLength: sftp.passwordLength,
-      passwordDollarCount: sftp.passwordDollarCount,
       port: sftp.port,
       remoteDirs: sftp.remoteDirs,
       enableFlag: sftp.enableFlag,
@@ -209,8 +211,6 @@ process.on("SIGINT", () => beginShutdown("SIGINT"));
       express.static(distPath, {
         index: false,
         setHeaders(res, filePath) {
-          // Allow module/style loads even with accidental crossorigin attrs.
-          res.setHeader("Access-Control-Allow-Origin", "*");
           if (filePath.includes(`${path.sep}assets${path.sep}`)) {
             res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
           }
@@ -243,7 +243,7 @@ process.on("SIGINT", () => beginShutdown("SIGINT"));
 
       const sftp = getSftpEnvStatus();
       console.log(
-        `[SFTP] configured=${sftp.configured} hostSet=${sftp.host} userSet=${sftp.user} passwordSet=${sftp.password} passwordSource=${sftp.passwordSource} passwordLen=${sftp.passwordLength} dollarCount=${sftp.passwordDollarCount} port=${sftp.port} dirs=${sftp.remoteDirs} ENABLE_EXCEL_SFTP_SYNC=${sftp.enableFlag ?? "(unset)"}`,
+        `[SFTP] configured=${sftp.configured} hostSet=${sftp.host} userSet=${sftp.user} passwordSet=${sftp.password} port=${sftp.port} dirs=${sftp.remoteDirs} ENABLE_EXCEL_SFTP_SYNC=${sftp.enableFlag ?? "(unset)"}`,
       );
 
       initializeScheduler();
