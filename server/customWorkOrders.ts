@@ -5,6 +5,7 @@
  */
 import { getPool, isDatabaseConfigured } from "./db";
 import { getAllWorkOrders } from "./excelParser";
+import { assertObjects, CUSTOM_WORK_ORDER_OBJECTS, startupDdlEnabled } from "./schemaBootstrap";
 
 export const NO_CUSTOMER_FOLDER = "No Customer";
 
@@ -59,6 +60,10 @@ export async function ensureCustomWorkOrdersTable(): Promise<void> {
     ensurePromise = (async () => {
       const client = await getPool().connect();
       try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, CUSTOM_WORK_ORDER_OBJECTS);
+          return;
+        }
         await client.query("SELECT pg_advisory_lock($1)", [LOCK_KEY]);
         try {
           await client.query(`

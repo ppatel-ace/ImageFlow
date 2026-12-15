@@ -4,6 +4,7 @@
  * Env: GOOGLE_SERVICE_ACCOUNT_JSON — the JSON key, raw or base64.
  */
 import { createSign } from "crypto";
+import { IntegrationDisabledError, isIntegrationEnabled } from "./integrations";
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
@@ -48,6 +49,17 @@ function loadKey(): ServiceAccountKey | null {
   }
 }
 
+export function googleDriveCredentialsPresent(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim());
+}
+
+/** Service-account Drive reader used by the photo migration. Not the Replit connector. */
+export function isGoogleDriveIntegrationEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const flag = env.ENABLE_GOOGLE_DRIVE?.trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+  return isIntegrationEnabled("ENABLE_GOOGLE_DRIVE", googleDriveCredentialsPresent(env), env);
+}
+
 export function getDriveReaderStatus(): { configured: boolean; serviceAccountEmail: string | null } {
   const key = loadKey();
   return { configured: Boolean(key), serviceAccountEmail: key?.client_email ?? null };
@@ -58,6 +70,12 @@ function base64Url(input: Buffer | string): string {
 }
 
 async function getToken(): Promise<string> {
+  if (!isGoogleDriveIntegrationEnabled()) {
+    throw new IntegrationDisabledError(
+      "google-drive",
+      "Google Drive is disabled. Set GOOGLE_SERVICE_ACCOUNT_JSON and ENABLE_GOOGLE_DRIVE=true outside Replit.",
+    );
+  }
   if (cachedToken && cachedToken.expiresAt - 60_000 > Date.now()) return cachedToken.token;
   const key = loadKey();
   if (!key) throw new Error("Missing required env var: GOOGLE_SERVICE_ACCOUNT_JSON");

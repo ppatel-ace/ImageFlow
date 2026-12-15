@@ -10,6 +10,8 @@
  * Canonical copy lives in ace-platform/shared/activityAudit.ts; spokes keep a verbatim copy.
  */
 
+import { isIntegrationEnabled } from "./integrations";
+
 export type AuditIdentity = {
   email?: string | null;
   displayName?: string | null;
@@ -197,7 +199,16 @@ function clientIp(req: AnyReq): string | null {
   return req.ip?.trim() || null;
 }
 
+function platformIngestConfigured(): boolean {
+  return Boolean(
+    process.env.PLATFORM_INGEST_URL?.trim() &&
+      (process.env.PLATFORM_AUDIT_INGEST_SECRET?.trim() || process.env.PLATFORM_INGEST_SECRET?.trim()),
+  );
+}
+
 function httpSink<T>(): ((events: T[]) => Promise<unknown>) | null {
+  // Deployment gate. Unset in production is a no-op unless Hub credentials are already set.
+  if (!isIntegrationEnabled("ENABLE_PLATFORM_INGEST", platformIngestConfigured())) return null;
   const base = process.env.PLATFORM_INGEST_URL?.trim();
   const secret = process.env.PLATFORM_AUDIT_INGEST_SECRET?.trim();
   if (!base || !secret) return null;

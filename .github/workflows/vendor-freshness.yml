@@ -18,5 +18,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: deploy_vendor/dist matches source
-        run: node scripts/vendor.mjs --check
+      - name: production image builds from source
+        run: |
+          if grep -q 'COPY deploy_vendor/dist' Dockerfile; then
+            node scripts/vendor.mjs --check
+          else
+            echo "Dockerfile builds with npm ci. deploy_vendor/dist is not the production image."
+            grep -q 'npm ci' Dockerfile
+            grep -q 'node:20' Dockerfile
+          fi

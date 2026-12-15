@@ -5,15 +5,20 @@
 import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
 import * as schema from "../shared/schema";
-
-const { Pool } = pg;
+import { createPgPool, resolveDatabaseUrlSource } from "./pgConfig";
+import {
+  assertObjects,
+  startupDdlEnabled,
+  UPLOAD_HISTORY_OBJECTS,
+  UPLOAD_JOBS_OBJECTS,
+} from "./schemaBootstrap";
 
 let pool: pg.Pool | null = null;
 let db: ReturnType<typeof drizzle<typeof schema>> | null = null;
 let ensurePromise: Promise<void> | null = null;
 
 export function isDatabaseConfigured(): boolean {
-  return Boolean(process.env.DATABASE_URL?.trim());
+  return resolveDatabaseUrlSource() !== null;
 }
 
 export function getDb() {
@@ -21,11 +26,7 @@ export function getDb() {
     throw new Error("DATABASE_URL is not set — upload history requires Postgres");
   }
   if (!pool) {
-    pool = new Pool({
-      connectionString: process.env.DATABASE_URL!.trim(),
-      ssl: process.env.DATABASE_SSL === "true" ? { rejectUnauthorized: false } : undefined,
-      max: 8,
-    });
+    pool = createPgPool({ max: 8 });
     db = drizzle(pool, { schema });
   }
   return db!;
@@ -45,6 +46,10 @@ export async function ensureUploadJobsTable(): Promise<void> {
     ensureJobsPromise = (async () => {
       const client = await getPool().connect();
       try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, UPLOAD_JOBS_OBJECTS);
+          return;
+        }
         await client.query("SELECT pg_advisory_lock($1)", [874203152]);
         try {
           if (!(await tableExists(client, "imageflow_upload_jobs"))) {
@@ -125,10 +130,20 @@ export async function ensureUploadHistoryTable(): Promise<void> {
     ensurePromise = (async () => {
       const client = await getPool().connect();
       try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, UPLOAD_HISTORY_OBJECTS);
+          return;
+        }
         // Serialize DDL across containers/processes on this DB
         await client.query("SELECT pg_advisory_lock($1)", [874203151]);
         try {
           if (await tableExists(client, "imageflow_upload_history")) {
+            await client.query(`
+              CREATE INDEX IF NOT EXISTS imageflow_upload_history_uploaded_at_idx
+                ON imageflow_upload_history (uploaded_at DESC);
+              CREATE INDEX IF NOT EXISTS imageflow_upload_history_user_id_idx
+                ON imageflow_upload_history (user_id);
+            `);
             return;
           }
 
@@ -160,6 +175,12 @@ export async function ensureUploadHistoryTable(): Promise<void> {
               msg.includes("already exists")
             ) {
               if (await tableExists(client, "imageflow_upload_history")) {
+                await client.query(`
+                  CREATE INDEX IF NOT EXISTS imageflow_upload_history_uploaded_at_idx
+                    ON imageflow_upload_history (uploaded_at DESC);
+                  CREATE INDEX IF NOT EXISTS imageflow_upload_history_user_id_idx
+                    ON imageflow_upload_history (user_id);
+                `);
                 return;
               }
             }

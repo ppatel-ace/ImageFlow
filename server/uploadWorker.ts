@@ -11,6 +11,8 @@
  */
 import cron from "node-cron";
 import { isDatabaseConfigured } from "./db";
+import { isJobEnabled } from "./integrations";
+import { acquireJobLock, runWithAdvisoryLock, trackCron, trackInterval } from "./jobs";
 import {
   probeSharePointAccess,
   retryCheckIn,
@@ -46,6 +48,8 @@ const HEARTBEAT_MS = 60_000;
 const PROBE_EVERY_MS = 60_000;
 const PURGE_EVERY_MS = 60 * 60 * 1000;
 const NIGHTLY_SWEEP_CRON = "15 2 * * *";
+const UPLOAD_WORKER_LOCK = 874203202;
+const CHECKIN_SWEEP_LOCK = 874203203;
 
 let started = false;
 let active = 0;
@@ -281,20 +285,38 @@ export function kickUploadWorker(): void {
 
 export function startUploadWorker(): void {
   if (started) return;
+  if (!isJobEnabled("IMAGEFLOW_UPLOAD_WORKER")) {
+    console.log("[cron] uploadWorker disabled");
+    return;
+  }
   if (!isDatabaseConfigured()) {
     console.warn("[upload] DATABASE_URL not set — staging queue disabled; legacy sync upload only");
     return;
   }
-  if (process.env.IMAGEFLOW_UPLOAD_WORKER === "false") {
-    console.warn("[upload] IMAGEFLOW_UPLOAD_WORKER=false — worker not started in this process");
-    return;
-  }
+  void startUploadWorkerLocked();
+}
+
+async function startUploadWorkerLocked(): Promise<void> {
+  if (started) return;
+  const lock = await acquireJobLock("uploadWorker", UPLOAD_WORKER_LOCK);
+  if (!lock) return;
   started = true;
   console.log(`[upload] worker started (concurrency=${CONCURRENCY})`);
-  setInterval(() => void drain(), POLL_MS).unref();
-  cron.schedule(NIGHTLY_SWEEP_CRON, () => void runCheckinSweep("recent"), {
-    timezone: "America/New_York",
-  });
+  const poll = setInterval(() => void drain(), POLL_MS);
+  poll.unref();
+  trackInterval(poll);
+  if (isJobEnabled("ENABLE_UPLOAD_CHECKIN_SWEEP")) {
+    const task = cron.schedule(NIGHTLY_SWEEP_CRON, () => {
+      void runWithAdvisoryLock("uploadCheckinSweep", CHECKIN_SWEEP_LOCK, async () => {
+        await runCheckinSweep("recent");
+      });
+    }, {
+      timezone: "America/New_York",
+    });
+    trackCron(task);
+  } else {
+    console.log("[cron] uploadCheckinSweep disabled");
+  }
   void drain();
 }
 

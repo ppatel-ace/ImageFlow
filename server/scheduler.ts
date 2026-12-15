@@ -1,6 +1,10 @@
 import cron from 'node-cron';
 import { checkForNewExcelFile, isExcelSyncAvailable } from './excelSync';
 import { reloadExcelData } from './excelParser';
+import { isJobEnabled } from './integrations';
+import { runWithAdvisoryLock, trackCron, trackTimeout } from './jobs';
+
+const EXCEL_SFTP_LOCK = 874203201;
 
 async function runExcelUpdate(label: string): Promise<void> {
   console.log(`[Scheduler] ${label}`);
@@ -31,6 +35,10 @@ async function runExcelUpdate(label: string): Promise<void> {
 
 // Server-side scheduled task to check for Excel updates at 7:20 AM EST/EDT daily
 export function initializeScheduler() {
+  if (!isJobEnabled("ENABLE_EXCEL_SFTP_CRON")) {
+    console.log("[cron] excelSftp disabled");
+    return;
+  }
   if (!isExcelSyncAvailable()) {
     console.warn(
       '[Scheduler] Excel SFTP sync disabled — set SFTP_HOST, SFTP_USER, and SFTP_PASSWORD. SharePoint image uploads are unaffected.',
@@ -42,7 +50,7 @@ export function initializeScheduler() {
 
   const cronExpression = '20 7 * * *';
 
-  cron.schedule(cronExpression, async () => {
+  const task = cron.schedule(cronExpression, async () => {
     const timestamp = new Date().toLocaleString('en-US', {
       timeZone: 'America/New_York',
       year: 'numeric',
@@ -54,18 +62,20 @@ export function initializeScheduler() {
       hour12: false
     });
 
-    await runExcelUpdate(`Running scheduled Excel SFTP update at ${timestamp} EST/EDT`);
+    await runWithAdvisoryLock("excelSftp", EXCEL_SFTP_LOCK, () =>
+      runExcelUpdate(`Running scheduled Excel SFTP update at ${timestamp} EST/EDT`),
+    );
   }, {
     timezone: 'America/New_York'
   });
+  trackCron(task);
 
   console.log('[Scheduler] ✓ Excel SFTP scheduler initialized (daily at 7:20 AM EST/EDT)');
 
-  setTimeout(async () => {
-    try {
-      await runExcelUpdate('Running initial Excel SFTP update check on server startup...');
-    } catch (error: any) {
-      console.error('[Scheduler] Initial update check error:', error?.message || String(error));
-    }
+  const initial = setTimeout(() => {
+    void runWithAdvisoryLock("excelSftp", EXCEL_SFTP_LOCK, () =>
+      runExcelUpdate('Running initial Excel SFTP update check on server startup...'),
+    );
   }, 10000);
+  trackTimeout(initial);
 }

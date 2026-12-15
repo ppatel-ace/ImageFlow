@@ -2,7 +2,13 @@ import { loadEnvFile, isSsoEnabled } from "./env";
 loadEnvFile();
 
 import express, { type Request, Response, NextFunction } from "express";
+import type { Server } from "http";
 import { registerRoutes } from "./routes";
+import { registerHealthRoutes } from "./health";
+import { closeAllPools } from "./pgConfig";
+import { stopScheduling } from "./jobs";
+import { gracefulShutdown, resolveShutdownTimeoutMs } from "./shutdown";
+import { logSchemaMode } from "./schemaBootstrap";
 import { initializeScheduler } from "./scheduler";
 import { registerAceSsoRoutes, requireAceSsoApp, requireAceSsoSpa, type AceAuthRequest } from "./aceSso";
 import { createActivityAudit, createUsageRelay } from "./activityAudit";
@@ -27,6 +33,8 @@ function log(message: string, source = "express") {
 }
 
 const app = express();
+// Before SSO and every other middleware. A database outage must not block liveness.
+registerHealthRoutes(app);
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 
@@ -135,8 +143,34 @@ app.post(
   createUsageRelay({ appSlug: "imageflow", getIdentity: ssoAuditIdentity }),
 );
 
+let httpServer: Server | null = null;
+let shutdownStarted = false;
+
+function beginShutdown(signal: string): void {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  void gracefulShutdown({
+    signal,
+    timeoutMs: resolveShutdownTimeoutMs(process.env.SHUTDOWN_TIMEOUT_MS),
+    stopScheduling,
+    closeServer: () =>
+      new Promise<void>((resolve, reject) => {
+        if (!httpServer) {
+          resolve();
+          return;
+        }
+        httpServer.close((err) => (err ? reject(err) : resolve()));
+      }),
+    closePools: () => closeAllPools(),
+  });
+}
+
+process.on("SIGTERM", () => beginShutdown("SIGTERM"));
+process.on("SIGINT", () => beginShutdown("SIGINT"));
+
 (async () => {
   const server = await registerRoutes(app);
+  httpServer = server;
   // Node's 5-minute default would cut off a ~100 MB video sent over slow shop Wi-Fi.
   server.requestTimeout = 30 * 60 * 1000;
 
@@ -205,6 +239,7 @@ app.post(
     },
     () => {
       log(`serving on port ${port}`);
+      logSchemaMode();
 
       const sftp = getSftpEnvStatus();
       console.log(

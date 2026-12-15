@@ -1,0 +1,12 @@
+node_modules
+dist
+.git
+.env
+.env.*
+deploy_vendor
+attached_assets
+coverage
+*.md
+.github
+certs
+.gmail-tokens.json
