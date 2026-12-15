@@ -158,7 +158,12 @@ export function buildSslConfig(
   };
   const rootCert = env.PGSSLROOTCERT?.trim();
   if (rootCert) {
-    ssl.ca = fs.readFileSync(rootCert);
+    try {
+      ssl.ca = fs.readFileSync(rootCert);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[DB] PGSSLROOTCERT could not be read. Continuing without a custom CA. ${message}`);
+    }
   }
   if (mode === "verify-ca") {
     ssl.checkServerIdentity = () => undefined;
