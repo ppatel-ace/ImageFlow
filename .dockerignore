@@ -10,3 +10,10 @@ coverage
 .github
 certs
 .gmail-tokens.json
+*.pem
+*.pfx
+*.key
+*.crt
+*.log
+*.dump
+*.bak
