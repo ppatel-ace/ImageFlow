@@ -59,7 +59,7 @@ export function configuredGroupIds(env: NodeJS.ProcessEnv = process.env): string
     .split(/[,\s]+/)
     .map((part) => part.trim())
     .filter(Boolean);
-  return [...new Set(ids)];
+  return Array.from(new Set(ids));
 }
 
 export function encodeClientPrincipal(payload: unknown): string {
@@ -121,7 +121,7 @@ function groupClaims(claims: Array<{ typ: string; val: unknown }>): string[] {
       }
     }
   }
-  return [...new Set(groups)];
+  return Array.from(new Set(groups));
 }
 
 export function principalFromPayload(payload: unknown): AzurePrincipal | null {

@@ -265,18 +265,21 @@ export function requireAceSsoApp(app: AceAppSlug) {
     if (!payload) {
       const loginUrl = buildSsoLoginUrl(req);
       if (loginUrl) {
-        return res.status(401).json({
+        res.status(401).json({
           error: "Unauthorized",
           ssoLoginUrl: loginUrl,
         });
+        return;
       }
-      return res.status(401).json({ error: "Unauthorized" });
+      res.status(401).json({ error: "Unauthorized" });
+      return;
     }
     if (!hasAppAccess(payload, app)) {
-      return res.status(403).json({
+      res.status(403).json({
         error: "Forbidden",
         message: "You do not have access to this application.",
       });
+      return;
     }
     next();
   };

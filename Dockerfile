@@ -1,6 +1,6 @@
 # Production image for Azure Government.
 # Dependencies are installed here. The runtime host does not need the npm registry.
-FROM node:20-bookworm-slim AS build
+FROM node:22-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 # The lockfile still records Replit's package firewall. Rewrite it before npm ci.
@@ -9,7 +9,7 @@ RUN sed -i 's#http://package-firewall.replit.local/npm#https://registry.npmjs.or
 COPY . .
 RUN npm run build
 
-FROM node:20-bookworm-slim AS runtime
+FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./
