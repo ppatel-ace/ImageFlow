@@ -66,7 +66,10 @@ Secret classification:
 | `SSO_JWT_SECRET` | Required when `ENABLE_SSO=true` | Secret | ACE SSO cookie. The process still listens if it is missing. |
 | `SSO_LOGIN_URL` | Required for the SSO redirect when SSO is on | Config | |
 | `APP_URL` | No | Config | Public origin used when building an SSO redirect. |
-| `ENABLE_SSO` | No | Config | SSO is off unless this is explicitly true. |
+| `ENABLE_SSO` | No | Config | SSO is off unless this is explicitly true. Ignored when `AUTH_MODE=azure-app-service`. |
+| `AUTH_MODE` | No | Config | `legacy` (default) or `azure-app-service`. In azure mode the app trusts the `X-MS-CLIENT-PRINCIPAL` header that App Service authentication injects. Never enable on a process reachable without that platform in front. |
+| `AZURE_AUTH_GROUP_IDS` | Yes in azure mode | Config | Comma/space list of Entra group **object IDs** allowed into the app. Display names never arrive; a principal without a listed group gets `403 group_not_authorized`. |
+| `IMAGEFLOW_ADMIN_GROUP_IDS` | No | Config | Entra group object IDs whose members are admins (`/api/upload/stats`, `/api/admin/excel-import`). `IMAGEFLOW_ADMIN_EMAILS` and Entra roles containing "admin" also grant admin. |
 | `ENABLE_SHAREPOINT` | Set `true` when Graph credentials are not yet the only signal you want | Config | Unset in production is on only when Azure Graph credentials are present. |
 | `AZURE_TENANT_ID` | Required to upload to SharePoint | Identity | |
 | `AZURE_CLIENT_ID` | Required to upload to SharePoint | Identity | |

@@ -26,6 +26,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-}
       # Upload staging queue (imageflow_upload_jobs) worker + stats access
       IMAGEFLOW_ADMIN_EMAILS: ${IMAGEFLOW_ADMIN_EMAILS:-}
+      IMAGEFLOW_ADMIN_GROUP_IDS: ${IMAGEFLOW_ADMIN_GROUP_IDS:-}
       IMAGEFLOW_UPLOAD_CONCURRENCY: ${IMAGEFLOW_UPLOAD_CONCURRENCY:-6}
       IMAGEFLOW_UPLOAD_WORKER: ${IMAGEFLOW_UPLOAD_WORKER:-true}
       # Teams incoming-webhook / Workflows URL for stuck, blocked or not-checked-in uploads

@@ -7,6 +7,7 @@ import type { Request, Response, NextFunction, Express } from "express";
 import { isSsoEnabled } from "./env";
 import {
   authorizeAzurePrincipal,
+  isAnonymousHealthPath,
   readPrincipalHeader,
   resolveAuthMode,
   type AzurePrincipal,
@@ -20,6 +21,8 @@ export interface AceSsoJwtPayload {
   name: string;
   employeeId?: string;
   groups?: string[];
+  /** Entra app roles — populated only in azure-app-service mode. */
+  roles?: string[];
   apps?: string[];
   iat?: number;
   exp?: number;
@@ -161,6 +164,35 @@ export function hasAppAccess(
   return payload.apps?.includes(app) ?? false;
 }
 
+/**
+ * ImageFlow admins. Legacy SSO sends group *names* ("admin" substring);
+ * Azure Easy Auth sends Entra group *object IDs* — matched against
+ * IMAGEFLOW_ADMIN_GROUP_IDS — and app roles in the roles claim.
+ * IMAGEFLOW_ADMIN_EMAILS works in every mode.
+ */
+export function isImageflowAdminUser(
+  user: (AceSsoJwtPayload & { id?: string }) | null | undefined,
+): boolean {
+  if (!user) return false;
+  if (user.id === "local-dev" || user.sub === "local-dev") return true;
+  const emails = (process.env.IMAGEFLOW_ADMIN_EMAILS || "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  if (user.email && emails.includes(user.email.toLowerCase())) return true;
+  const groupIds = (process.env.IMAGEFLOW_ADMIN_GROUP_IDS || "")
+    .split(/[,\s]+/)
+    .map((e) => e.trim())
+    .filter(Boolean);
+  if (
+    groupIds.length &&
+    (user.groups || []).some((g) => groupIds.includes(g))
+  ) {
+    return true;
+  }
+  return [...(user.groups || []), ...(user.roles || [])].some((g) => /admin/i.test(g));
+}
+
 function refreshSsoTokenIfNeeded(
   token: string,
   payload: AceSsoJwtPayload,
@@ -220,6 +252,13 @@ export function tryAceSsoFromRequest(
   return payload;
 }
 
+export function syntheticLocalUserAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  if ((env.NODE_ENV || "").trim().toLowerCase() === "production") return false;
+  const raw = env.ENABLE_LOCAL_DEV_USER?.trim().toLowerCase();
+  if (raw === "0" || raw === "false" || raw === "off" || raw === "no") return false;
+  return true;
+}
+
 function applyAzurePrincipal(req: AceAuthRequest, principal: AzurePrincipal, app: AceAppSlug): void {
   req.aceSsoUser = {
     id: principal.objectId,
@@ -227,6 +266,7 @@ function applyAzurePrincipal(req: AceAuthRequest, principal: AzurePrincipal, app
     email: principal.email || "",
     name: principal.name || "",
     groups: principal.groups,
+    roles: principal.roles,
     apps: [app],
   };
 }
@@ -251,6 +291,10 @@ export function requireAceSsoApp(app: AceAppSlug) {
       return;
     }
     if (!isSsoEnabled()) {
+      if (!syntheticLocalUserAllowed()) {
+        res.status(500).json({ error: "sso_not_configured" });
+        return;
+      }
       req.aceSsoUser = {
         id: "local-dev",
         sub: "local-dev",
@@ -265,18 +309,21 @@ export function requireAceSsoApp(app: AceAppSlug) {
     if (!payload) {
       const loginUrl = buildSsoLoginUrl(req);
       if (loginUrl) {
-        return res.status(401).json({
+        res.status(401).json({
           error: "Unauthorized",
           ssoLoginUrl: loginUrl,
         });
+        return;
       }
-      return res.status(401).json({ error: "Unauthorized" });
+      res.status(401).json({ error: "Unauthorized" });
+      return;
     }
     if (!hasAppAccess(payload, app)) {
-      return res.status(403).json({
+      res.status(403).json({
         error: "Forbidden",
         message: "You do not have access to this application.",
       });
+      return;
     }
     next();
   };
@@ -313,9 +360,7 @@ function isPublicStaticPath(pathname: string): boolean {
  */
 export function requireAceSsoSpa(app: AceAppSlug) {
   return (req: AceAuthRequest, res: Response, next: NextFunction): void => {
-    if (req.path.startsWith("/api/") || req.path === "/health" || req.path.startsWith("/health/")) return next();
-    if (isPublicStaticPath(req.path)) return next();
-    if (req.method !== "GET" && req.method !== "HEAD") return next();
+    if (req.path.startsWith("/api/")) return next();
 
     let mode: ReturnType<typeof resolveAuthMode> = "legacy";
     try {
@@ -325,16 +370,25 @@ export function requireAceSsoSpa(app: AceAppSlug) {
       return;
     }
     if (mode === "azure-app-service") {
+      if (isAnonymousHealthPath(req.path)) return next();
       const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
       if (!result.ok) {
-        res.status(401).send("Sign-in required");
+        res.status(result.status).send(result.error);
         return;
       }
       applyAzurePrincipal(req, result.principal, app);
       return next();
     }
 
+    if (req.path === "/health" || req.path.startsWith("/health/")) return next();
+    if (isPublicStaticPath(req.path)) return next();
+    if (req.method !== "GET" && req.method !== "HEAD") return next();
+
     if (!isSsoEnabled()) {
+      if (!syntheticLocalUserAllowed()) {
+        res.status(500).send("SSO is not configured");
+        return;
+      }
       return next();
     }
 
@@ -367,6 +421,14 @@ function safeSpaNextPath(nextPath: string | undefined): string {
 
 export function registerAceSsoRoutes(app: Express, appSlug: AceAppSlug = "imageflow"): void {
   app.get("/api/auth/sso/callback", (req, res) => {
+    try {
+      if (resolveAuthMode() === "azure-app-service") {
+        const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
+        if (!result.ok) return res.status(result.status).json({ error: result.error });
+      }
+    } catch {
+      return res.status(500).json({ error: "Invalid AUTH_MODE" });
+    }
     const rawToken = req.query.ace_token as string | undefined;
     const safeNext = safeSpaNextPath(req.query.next as string | undefined);
     if (!rawToken) return res.redirect(safeNext);
@@ -398,6 +460,7 @@ export function registerAceSsoRoutes(app: Express, appSlug: AceAppSlug = "imagef
         res.status(result.status).json({ authenticated: false, error: result.error });
         return;
       }
+      applyAzurePrincipal(req, result.principal, appSlug);
       res.json({
         authenticated: true,
         via: "azure-app-service",
@@ -407,12 +470,17 @@ export function registerAceSsoRoutes(app: Express, appSlug: AceAppSlug = "imagef
           email: result.principal.email,
           name: result.principal.name,
           groups: result.principal.groups,
+          roles: result.principal.roles,
           apps: [appSlug],
+          isAdmin: isImageflowAdminUser(req.aceSsoUser),
         },
       });
       return;
     }
     if (!isSsoEnabled()) {
+      if (!syntheticLocalUserAllowed()) {
+        return res.status(500).json({ authenticated: false, error: "sso_not_configured" });
+      }
       return res.json({
         authenticated: true,
         via: "disabled",
@@ -423,6 +491,7 @@ export function registerAceSsoRoutes(app: Express, appSlug: AceAppSlug = "imagef
           name: "Local User",
           groups: [],
           apps: [appSlug],
+          isAdmin: true,
         },
       });
     }
@@ -439,6 +508,7 @@ export function registerAceSsoRoutes(app: Express, appSlug: AceAppSlug = "imagef
           name: payload.name,
           groups: payload.groups ?? [],
           apps: payload.apps ?? [],
+          isAdmin: isImageflowAdminUser(payload),
         },
       });
     }
@@ -453,13 +523,39 @@ export function registerAceSsoRoutes(app: Express, appSlug: AceAppSlug = "imagef
     res.json({ authenticated: false, ssoEnabled: true });
   });
 
-  app.post("/api/auth/sso/logout", (_req, res) => {
+  const azureLogoutAllowed = (req: Request, res: Response): boolean => {
+    try {
+      if (resolveAuthMode() !== "azure-app-service") return true;
+    } catch {
+      res.status(500).json({ error: "Invalid AUTH_MODE" });
+      return false;
+    }
+    const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return false;
+    }
+    return true;
+  };
+
+  app.post("/api/auth/sso/logout", (req, res) => {
+    if (!azureLogoutAllowed(req, res)) return;
     clearAceSsoCookie(res);
     res.json({ ok: true });
   });
 
-  app.get("/api/auth/sso/logout", (_req, res) => {
+  app.get("/api/auth/sso/logout", (req, res) => {
+    if (!azureLogoutAllowed(req, res)) return;
     clearAceSsoCookie(res);
+    // Easy Auth clears its own session at /.auth/logout; SSO_LOGIN_URL would
+    // bounce the user back to a login provider this deployment does not use.
+    try {
+      if (resolveAuthMode() === "azure-app-service") {
+        return res.redirect("/.auth/logout?post_logout_redirect_uri=/");
+      }
+    } catch {
+      /* fall through to the legacy redirect */
+    }
     const ssoBase = process.env.SSO_LOGIN_URL;
     if (ssoBase) return res.redirect(ssoBase);
     res.redirect("/");

@@ -12,9 +12,19 @@
 export type AuthMode = "legacy" | "azure-app-service";
 
 export interface AzurePrincipal {
+  /** Stable Entra object id; also copied to userId for app handlers. */
   objectId: string;
+  userId: string;
+  /** Best available sign-in address/UPN using the existing fallback order. */
   email: string | null;
+  /** The preferred_username claim only; null when Azure omits it. */
+  preferredUsername: string | null;
+  /** Display name claim; also copied to name for existing app handlers. */
   name: string | null;
+  displayName: string | null;
+  /** Easy Auth identity provider, normally aad for Entra. */
+  provider: string | null;
+  roles: string[];
   groups: string[];
   authType: string | null;
 }
@@ -46,6 +56,14 @@ const GROUP_TYPES = [
   "http://schemas.microsoft.com/ws/2008/06/identity/claims/groups",
 ];
 
+const ROLE_TYPES = [
+  "roles",
+  "role",
+  "http://schemas.microsoft.com/ws/2008/06/identity/claims/role",
+];
+
+const PREFERRED_USERNAME_TYPES = ["preferred_username"];
+
 export function resolveAuthMode(env: NodeJS.ProcessEnv = process.env): AuthMode {
   const raw = (env.AUTH_MODE ?? "legacy").trim().toLowerCase();
   if (raw === "" || raw === "legacy" || raw === "portainer") return "legacy";
@@ -53,13 +71,18 @@ export function resolveAuthMode(env: NodeJS.ProcessEnv = process.env): AuthMode 
   throw new Error('AUTH_MODE must be "legacy" or "azure-app-service"');
 }
 
+const GUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const GROUP_OBJECT_ID_PATTERN = GUID_PATTERN;
+const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 export function configuredGroupIds(env: NodeJS.ProcessEnv = process.env): string[] {
   const raw = [env.AZURE_AUTH_GROUP_IDS, env.AZURE_AUTH_GROUP_ID].filter(Boolean).join(",");
   const ids = raw
     .split(/[,\s]+/)
     .map((part) => part.trim())
-    .filter(Boolean);
-  return [...new Set(ids)];
+    .filter(Boolean)
+    .filter((part) => GROUP_OBJECT_ID_PATTERN.test(part));
+  return Array.from(new Set(ids));
 }
 
 export function encodeClientPrincipal(payload: unknown): string {
@@ -73,9 +96,14 @@ export function readPrincipalHeader(headers: NodeJS.Dict<string | string[] | und
   return raw;
 }
 
+/** Only platform probes are anonymous in Azure mode. Legacy health aliases are not. */
+export function isAnonymousHealthPath(path: string | undefined): boolean {
+  return path === "/health/live" || path === "/health/ready";
+}
+
 function decodePrincipalJson(header: string): unknown | null {
   const trimmed = header.trim();
-  if (!trimmed || trimmed.length > 100_000) return null;
+  if (!trimmed || trimmed.length > 100_000 || !BASE64_PATTERN.test(trimmed)) return null;
   let json: string;
   try {
     json = Buffer.from(trimmed, "base64").toString("utf8");
@@ -108,33 +136,52 @@ function firstClaim(claims: Array<{ typ: string; val: unknown }>, types: string[
   return null;
 }
 
-function groupClaims(claims: Array<{ typ: string; val: unknown }>): string[] {
-  const wanted = new Set(GROUP_TYPES.map((type) => type.toLowerCase()));
-  const groups: string[] = [];
+function multiValueClaims(claims: Array<{ typ: string; val: unknown }>, types: string[], splitValues = true): string[] {
+  const wanted = new Set(types.map((type) => type.toLowerCase()));
+  const valuesOut: string[] = [];
   for (const claim of claims) {
     if (!wanted.has(claim.typ.toLowerCase())) continue;
     const values = Array.isArray(claim.val) ? claim.val : [claim.val];
     for (const value of values) {
       if (typeof value !== "string") continue;
+      if (!splitValues) {
+        if (value.trim()) valuesOut.push(value.trim());
+        continue;
+      }
       for (const part of value.split(/[,\s]+/)) {
-        if (part.trim()) groups.push(part.trim());
+        if (part.trim()) valuesOut.push(part.trim());
       }
     }
   }
-  return [...new Set(groups)];
+  return Array.from(new Set(valuesOut));
+}
+
+function groupClaims(claims: Array<{ typ: string; val: unknown }>): string[] {
+  return multiValueClaims(claims, GROUP_TYPES);
+}
+
+function roleClaims(claims: Array<{ typ: string; val: unknown }>): string[] {
+  return multiValueClaims(claims, ROLE_TYPES, false);
 }
 
 export function principalFromPayload(payload: unknown): AzurePrincipal | null {
   const claims = claimList(payload);
   const objectId = firstClaim(claims, OBJECT_ID_TYPES);
-  if (!objectId || objectId.length < 8 || objectId.length > 128) return null;
+  if (!objectId || !GUID_PATTERN.test(objectId)) return null;
   const authType = payload && typeof payload === "object" && typeof (payload as { auth_typ?: unknown }).auth_typ === "string"
     ? (payload as { auth_typ: string }).auth_typ
     : null;
+  const email = firstClaim(claims, EMAIL_TYPES);
+  const name = firstClaim(claims, NAME_TYPES);
   return {
     objectId,
-    email: firstClaim(claims, EMAIL_TYPES),
-    name: firstClaim(claims, NAME_TYPES),
+    userId: objectId,
+    email,
+    preferredUsername: firstClaim(claims, PREFERRED_USERNAME_TYPES),
+    name,
+    displayName: name,
+    provider: authType,
+    roles: roleClaims(claims),
     groups: groupClaims(claims),
     authType,
   };
