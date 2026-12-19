@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  boolean,
   customType,
   index,
   integer,
@@ -106,3 +107,24 @@ export const uploadJobs = pgTable(
 );
 
 export type UploadJobRow = typeof uploadJobs.$inferSelect;
+
+/** Admin work-order Excel imports — one row per upload attempt (success or failure). */
+export const excelImports = pgTable(
+  "imageflow_excel_imports",
+  {
+    id: text("id").primaryKey(),
+    importedAt: timestamp("imported_at", { withTimezone: true }).notNull().defaultNow(),
+    fileName: text("file_name").notNull(),
+    sizeBytes: integer("size_bytes").notNull().default(0),
+    rowsProcessed: integer("rows_processed").notNull().default(0),
+    success: boolean("success").notNull().default(false),
+    error: text("error"),
+    userId: text("user_id").notNull(),
+    userEmail: text("user_email").notNull(),
+    userName: text("user_name").notNull(),
+  },
+  (t) => [index("imageflow_excel_imports_imported_at_idx").on(t.importedAt)],
+);
+
+export type ExcelImportRow = typeof excelImports.$inferSelect;
+export type InsertExcelImport = typeof excelImports.$inferInsert;

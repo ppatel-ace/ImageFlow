@@ -8,11 +8,13 @@ import { IntegrationDisabledError, integrationDisabledPayload } from "./integrat
 import { SchemaValidationError } from "./schemaBootstrap";
 import {
   getAllWorkOrders,
+  loadExcelFromBuffer,
   reloadExcelData,
   getCurrentFileName,
 } from "./excelParser";
-import { requireAceSsoApp, type AceAuthRequest } from "./aceSso";
+import { isImageflowAdminUser, requireAceSsoApp, type AceAuthRequest } from "./aceSso";
 import { isDatabaseConfigured } from "./db";
+import { listExcelImports, recordExcelImport } from "./excelImports";
 import { listUploadHistory, recordUploadHistory } from "./uploadHistory";
 import {
   getUploadJobStatuses,
@@ -69,15 +71,7 @@ function userIdOf(req: AceAuthRequest): string | null {
 
 /** Upload stats admins: SSO group containing "admin" or email in IMAGEFLOW_ADMIN_EMAILS. */
 function isImageflowAdmin(req: AceAuthRequest): boolean {
-  const user = req.aceSsoUser;
-  if (!user) return false;
-  if (user.id === "local-dev") return true;
-  const allow = (process.env.IMAGEFLOW_ADMIN_EMAILS || "")
-    .split(",")
-    .map((e) => e.trim().toLowerCase())
-    .filter(Boolean);
-  if (user.email && allow.includes(user.email.toLowerCase())) return true;
-  return (user.groups || []).some((g) => /admin/i.test(g));
+  return isImageflowAdminUser(req.aceSsoUser);
 }
 
 function parseClientInfo(req: AceAuthRequest): Record<string, unknown> | null {
@@ -187,6 +181,69 @@ const upload = multer({
   limits: { fileSize: MAX_VIDEO_BYTES },
 });
 const requireImageflow = requireAceSsoApp("imageflow");
+
+// Work-order workbooks are parsed in memory and never written to disk.
+const MAX_EXCEL_BYTES = 50 * 1024 * 1024;
+const excelUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_EXCEL_BYTES },
+});
+
+function acceptExcelFile(req: AceAuthRequest, res: any, next: any) {
+  excelUpload.single("excelFile")(req, res, (err: any) => {
+    if (err?.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({
+        error: "File too large",
+        message: "Excel files must be 50 MB or smaller.",
+      });
+    }
+    if (err) return next(err);
+    next();
+  });
+}
+
+async function handleExcelImport(req: AceAuthRequest, res: any) {
+  const user = req.aceSsoUser!;
+  const fileName = String(req.file?.originalname || "").slice(0, 300);
+  const record = (outcome: { success: boolean; rowsProcessed: number; error?: string }) =>
+    recordExcelImport({
+      fileName: fileName || "unknown",
+      sizeBytes: req.file?.size ?? 0,
+      rowsProcessed: outcome.rowsProcessed,
+      success: outcome.success,
+      error: outcome.error ?? null,
+      userId: userIdOf(req) || "unknown",
+      userEmail: user.email || "unknown",
+      userName: user.name || user.email || "Unknown User",
+    }).catch((err: any) => {
+      console.warn("[excel-import] audit row failed:", err?.message || err);
+    });
+
+  if (!req.file) {
+    return res.status(400).json({ error: "No file uploaded", message: "Choose the Open Orders .xlsx file." });
+  }
+  const ext = (fileName.split(".").pop() || "").toLowerCase();
+  if (ext !== "xlsx") {
+    await record({ success: false, rowsProcessed: 0, error: `Rejected file type .${ext || "unknown"}` });
+    return res.status(400).json({ error: "Wrong file type", message: "Upload the Sage Open Orders .xlsx file." });
+  }
+
+  const result = await loadExcelFromBuffer(req.file.buffer, fileName);
+  if (!result.success) {
+    await record({ success: false, rowsProcessed: 0, error: result.error });
+    return res.status(422).json({ error: "Import failed", message: result.error });
+  }
+
+  await record({ success: true, rowsProcessed: result.rowsProcessed ?? 0 });
+  res.locals.auditRecord = { type: "excel_import", label: fileName };
+  res.json({
+    success: true,
+    message: "Work-order data updated from uploaded file",
+    fileName: result.fileName,
+    rowsProcessed: result.rowsProcessed,
+    source: "manual upload",
+  });
+}
 
 function acceptImageFile(req: AceAuthRequest, res: any, next: any) {
   upload.single("imageFile")(req, res, (err: any) => {
@@ -768,6 +825,34 @@ export async function registerRoutes(app: Express): Promise<Server> {
         error: "Failed to check for Excel updates",
         message: error.message || String(error),
       });
+    }
+  });
+
+  // Admin: manual upload of the Sage Open Orders workbook. Same parse/cache path
+  // as "Check for Updates"; independent of the SFTP / SharePoint / Drive flags.
+  app.post(
+    "/api/admin/excel-import",
+    requireImageflow,
+    acceptExcelFile,
+    async (req: AceAuthRequest, res) => {
+      if (!isImageflowAdmin(req)) return res.status(403).json({ error: "Admin only" });
+      try {
+        await handleExcelImport(req, res);
+      } catch (error: any) {
+        console.error("[excel-import] request failed:", error);
+        res.status(500).json({ error: "Import failed", message: error?.message || String(error) });
+      }
+    },
+  );
+
+  app.get("/api/admin/excel-import/history", requireImageflow, async (req: AceAuthRequest, res) => {
+    if (!isImageflowAdmin(req)) return res.status(403).json({ error: "Admin only" });
+    if (!isDatabaseConfigured()) return res.json({ items: [], databaseConfigured: false });
+    try {
+      res.json({ items: await listExcelImports({ limit: 100 }), databaseConfigured: true });
+    } catch (error: any) {
+      console.error("[excel-import] history failed:", error);
+      res.status(500).json({ error: "History lookup failed", message: error?.message || String(error) });
     }
   });
 

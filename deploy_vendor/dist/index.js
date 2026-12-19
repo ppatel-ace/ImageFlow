@@ -42,14 +42,49 @@ import SftpClient from "ssh2-sftp-client";
 import { writeFileSync, mkdirSync, existsSync as existsSync2 } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-var DEFAULT_REMOTE_DIRS = ["/mnt/sage", "/mnt/import"];
-var OPEN_ORDER_PATTERN = /^open\s*order\s*all\s*qty\s*only[_-\s].+\.xlsx$/i;
-function envFlagEnabled(name) {
-  const flag = process.env[name]?.trim().toLowerCase();
-  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+
+// server/integrations.ts
+var IntegrationDisabledError = class extends Error {
+  constructor(integration, message) {
+    super(message ?? `${integration} is disabled`);
+    this.integration = integration;
+    this.name = "IntegrationDisabledError";
+  }
+  status = 503;
+  code = "INTEGRATION_DISABLED";
+};
+function integrationDisabledPayload(integration, message) {
+  return {
+    error: message ?? `${integration} is disabled`,
+    code: "INTEGRATION_DISABLED",
+    integration
+  };
+}
+function parseExplicitFlag(value) {
+  const flag = value?.trim().toLowerCase();
+  if (!flag) return null;
   if (flag === "1" || flag === "true" || flag === "on" || flag === "yes") return true;
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
   return null;
 }
+function isProductionEnv(env = process.env) {
+  return (env.NODE_ENV || "").trim() === "production";
+}
+function isJobEnabled(name, env = process.env) {
+  const explicit = parseExplicitFlag(env[name]);
+  if (explicit !== null) return explicit;
+  return !isProductionEnv(env);
+}
+function isIntegrationEnabled(name, credentialsPresent, env = process.env) {
+  const explicit = parseExplicitFlag(env[name]);
+  if (explicit !== null) return explicit;
+  if (isProductionEnv(env)) return credentialsPresent;
+  return true;
+}
+
+// server/sftpImport.ts
+var DEFAULT_REMOTE_DIRS = ["/mnt/sage", "/mnt/import"];
+var OPEN_ORDER_PATTERN = /^open\s*order\s*all\s*qty\s*only[_-\s].+\.xlsx$/i;
 function resolveSftpPassword() {
   const b64 = process.env.SFTP_PASSWORD_B64?.trim();
   if (b64) {
@@ -70,12 +105,19 @@ function resolveSftpPassword() {
   }
   return plain;
 }
-function isExcelSftpSyncAvailable() {
-  const flag = envFlagEnabled("ENABLE_EXCEL_SFTP_SYNC");
-  if (flag === false) return false;
+function sftpCredentialsPresent() {
   return Boolean(
     process.env.SFTP_HOST?.trim() && process.env.SFTP_USER?.trim() && resolveSftpPassword()
   );
+}
+function isExcelSftpIntegrationEnabled() {
+  const flag = process.env.ENABLE_EXCEL_SFTP_SYNC?.trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+  return isIntegrationEnabled("ENABLE_EXCEL_SFTP_SYNC", sftpCredentialsPresent());
+}
+function isExcelSftpSyncAvailable() {
+  if (!isExcelSftpIntegrationEnabled()) return false;
+  return sftpCredentialsPresent();
 }
 function getSftpEnvStatus() {
   const resolved = resolveSftpPassword();
@@ -358,7 +400,26 @@ function buildClientAssertion(tokenUrl, clientId) {
   const signature = base64Url(signer.sign(privateKeyPem));
   return `${data}.${signature}`;
 }
+function sharePointUsesManagedIdentity(env = process.env) {
+  const raw = (env.SHAREPOINT_AUTH_MODE || "").trim().toLowerCase();
+  return raw === "managed-identity" || raw === "managed_identity";
+}
+function sharePointCredentialsPresent() {
+  if (sharePointUsesManagedIdentity()) {
+    const flag = process.env.ENABLE_SHAREPOINT?.trim().toLowerCase();
+    return flag === "1" || flag === "true" || flag === "on" || flag === "yes";
+  }
+  return Boolean(
+    process.env.AZURE_TENANT_ID?.trim() && process.env.AZURE_CLIENT_ID?.trim() && getAzureCredentialMode() !== "none"
+  );
+}
+function isSharePointIntegrationEnabled() {
+  const flag = process.env.ENABLE_SHAREPOINT?.trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+  return isIntegrationEnabled("ENABLE_SHAREPOINT", sharePointCredentialsPresent());
+}
 function getAzureCredentialMode() {
+  if (sharePointUsesManagedIdentity()) return "managed-identity";
   const secret = process.env.AZURE_CLIENT_SECRET?.trim();
   const secretLooksLikeGuidOnly = !!secret && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(secret);
   if (secret && !secretLooksLikeGuidOnly) return "secret";
@@ -391,9 +452,26 @@ function sitesPermissionHint(status, body) {
   return ` Azure app lacks SharePoint access. Fix (GCC High admin): (1) App registration \u2192 API permissions \u2192 Microsoft Graph application Sites.Selected (or Sites.ReadWrite.All) + admin consent. (2) Grant that app Write on the site (Grant-PnPAzureADAppSitePermission / Graph site permissions). (3) Prefer setting SHAREPOINT_SITE_ID so the app skips site hostname lookup (Sites.Selected often returns 403 on /sites/{host}:{path}). Graph detail: ${body.slice(0, 180)}`;
 }
 async function getAccessToken(scope = GRAPH_SCOPE) {
+  if (!isSharePointIntegrationEnabled()) {
+    throw new IntegrationDisabledError("sharepoint", "SharePoint is disabled");
+  }
   const cached2 = tokenCaches.get(scope);
   if (cached2 && cached2.expiresAt > Date.now() + 6e4) {
     return cached2.accessToken;
+  }
+  if (sharePointUsesManagedIdentity()) {
+    const { DefaultAzureCredential } = await import("@azure/identity");
+    const authorityHost = process.env.AZURE_AUTHORITY_HOST?.trim() || "https://login.microsoftonline.us";
+    const credential = new DefaultAzureCredential({ authorityHost });
+    const result = await credential.getToken(scope);
+    if (!result?.token) {
+      throw new Error("Managed identity did not return a Graph token");
+    }
+    tokenCaches.set(scope, {
+      accessToken: result.token,
+      expiresAt: result.expiresOnTimestamp
+    });
+    return result.token;
   }
   const tenantId = requireEnv("AZURE_TENANT_ID");
   const clientId = requireEnv("AZURE_CLIENT_ID");
@@ -1130,6 +1208,341 @@ async function probeSharePointAccess(options) {
   }
 }
 
+// server/pgConfig.ts
+import fs from "fs";
+import pg from "pg";
+var SSL_MODES = ["disable", "require", "verify-ca", "verify-full"];
+var trackedPools = /* @__PURE__ */ new Set();
+var tokenCache = null;
+var credentialKey = null;
+var credentialPromise = null;
+function trimEnv(env, name) {
+  const value = env[name]?.trim();
+  return value || void 0;
+}
+function resolveDatabaseUrlSource(env = process.env) {
+  if (trimEnv(env, "DATABASE_URL")) return "DATABASE_URL";
+  return null;
+}
+function resolveDatabaseUrl(env = process.env) {
+  const url = trimEnv(env, "DATABASE_URL");
+  if (!url) {
+    throw new Error("DATABASE_URL must be set");
+  }
+  return url;
+}
+function resolveDbAuthMode(env = process.env) {
+  const raw = (env.DB_AUTH_MODE || "password").trim().toLowerCase();
+  if (raw === "password" || raw === "") return "password";
+  if (raw === "azure-identity") return "azure-identity";
+  throw new Error('DB_AUTH_MODE must be "password" or "azure-identity"');
+}
+function parsePostgresUrl(connectionString) {
+  let url;
+  try {
+    url = new URL(connectionString);
+  } catch {
+    throw new Error("Database URL is not a valid postgresql:// URI");
+  }
+  if (url.protocol !== "postgresql:" && url.protocol !== "postgres:") {
+    throw new Error("Database URL must use the postgresql:// or postgres:// scheme");
+  }
+  const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  if (!url.hostname || !database) {
+    throw new Error("Database URL must include a host and a database name");
+  }
+  const sslRaw = (url.searchParams.get("sslmode") || "").trim().toLowerCase();
+  const sslMode = SSL_MODES.includes(sslRaw) ? sslRaw : void 0;
+  return {
+    host: url.hostname,
+    port: url.port ? Number(url.port) : 5432,
+    database,
+    user: url.username ? decodeURIComponent(url.username) : void 0,
+    password: url.password ? decodeURIComponent(url.password) : void 0,
+    sslMode
+  };
+}
+function isAzureDatabaseHost(host) {
+  const normalized = host.trim().toLowerCase().replace(/\.$/, "");
+  return normalized.endsWith(".postgres.database.usgovcloudapi.net") || normalized.endsWith(".postgres.database.windows.net");
+}
+function resolvePgSslMode(env, connectionString) {
+  const explicit = (env.PGSSLMODE || "").trim().toLowerCase();
+  if (explicit) {
+    if (!SSL_MODES.includes(explicit)) {
+      throw new Error(
+        `Unsupported PGSSLMODE "${explicit}". Expected disable, require, verify-ca, or verify-full.`
+      );
+    }
+    return explicit;
+  }
+  const parsed = parsePostgresUrl(connectionString);
+  if (parsed.sslMode) return parsed.sslMode;
+  if ((env.NODE_ENV || "").trim() === "production" && isAzureDatabaseHost(parsed.host)) {
+    return "verify-full";
+  }
+  return "disable";
+}
+function buildSslConfig(mode, host, env = process.env) {
+  if (mode === "disable") {
+    if ((env.NODE_ENV || "").trim() === "production" && (env.PGSSLMODE || "").trim().toLowerCase() === "disable") {
+      console.warn("[DB] PGSSLMODE=disable is explicit. TLS is off and certificates are not validated.");
+    }
+    return false;
+  }
+  const ssl = {
+    rejectUnauthorized: true
+  };
+  const rootCert = env.PGSSLROOTCERT?.trim();
+  if (rootCert) {
+    try {
+      ssl.ca = fs.readFileSync(rootCert);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[DB] PGSSLROOTCERT could not be read. Continuing without a custom CA. ${message}`);
+    }
+  }
+  if (mode === "verify-ca") {
+    ssl.checkServerIdentity = () => void 0;
+  } else {
+    ssl.servername = host;
+  }
+  return ssl;
+}
+function postgresTokenScope(host, env = process.env) {
+  const configured = env.AZURE_POSTGRES_SCOPE?.trim();
+  if (configured) return configured;
+  if (host.endsWith(".usgovcloudapi.net")) {
+    return "https://ossrdbms-aad.database.usgovcloudapi.net/.default";
+  }
+  return "https://ossrdbms-aad.database.windows.net/.default";
+}
+function postgresAuthorityHost(host, env = process.env) {
+  const configured = env.AZURE_AUTHORITY_HOST?.trim();
+  if (configured) return configured.replace(/\/$/, "");
+  if (host.endsWith(".usgovcloudapi.net")) return "https://login.microsoftonline.us";
+  return "https://login.microsoftonline.com";
+}
+async function acquirePostgresAccessToken(host, env = process.env) {
+  const scope = postgresTokenScope(host, env);
+  const authorityHost = postgresAuthorityHost(host, env);
+  const now = Date.now();
+  if (tokenCache && tokenCache.scope === scope && tokenCache.expiresOn - now > 5 * 60 * 1e3) {
+    return tokenCache.token;
+  }
+  if (!credentialPromise || credentialKey !== authorityHost) {
+    credentialKey = authorityHost;
+    credentialPromise = import("@azure/identity").then(({ DefaultAzureCredential }) => {
+      return new DefaultAzureCredential({ authorityHost });
+    });
+  }
+  const credential = await credentialPromise;
+  const result = await credential.getToken(scope);
+  if (!result?.token) {
+    throw new Error("Azure identity did not return a PostgreSQL access token");
+  }
+  tokenCache = { token: result.token, expiresOn: result.expiresOnTimestamp, scope };
+  return result.token;
+}
+function buildPoolConfig(overrides = {}, env = process.env) {
+  const connectionString = overrides.connectionString ?? resolveDatabaseUrl(env);
+  const parsed = parsePostgresUrl(connectionString);
+  const authMode = resolveDbAuthMode(env);
+  const sslMode = resolvePgSslMode(env, connectionString);
+  const user = authMode === "azure-identity" ? env.AZURE_POSTGRES_USER?.trim() || parsed.user : parsed.user;
+  if (authMode === "azure-identity" && !user) {
+    throw new Error(
+      "azure-identity authentication requires a database user (URI user or AZURE_POSTGRES_USER)"
+    );
+  }
+  const password = authMode === "azure-identity" ? () => acquirePostgresAccessToken(parsed.host, env) : parsed.password || void 0;
+  const config = {
+    host: parsed.host,
+    port: parsed.port,
+    database: parsed.database,
+    user,
+    password,
+    ssl: buildSslConfig(sslMode, parsed.host, env),
+    max: overrides.max,
+    connectionTimeoutMillis: overrides.connectionTimeoutMillis,
+    idleTimeoutMillis: overrides.idleTimeoutMillis ?? 3e4,
+    application_name: "imageflow"
+  };
+  if (authMode === "azure-identity") {
+    config.maxLifetimeSeconds = overrides.maxLifetimeSeconds ?? 45 * 60;
+  } else if (overrides.maxLifetimeSeconds != null) {
+    config.maxLifetimeSeconds = overrides.maxLifetimeSeconds;
+  }
+  return config;
+}
+function createPgPool(overrides = {}, env = process.env) {
+  const pool2 = new pg.Pool(buildPoolConfig(overrides, env));
+  trackedPools.add(pool2);
+  const originalEnd = pool2.end.bind(pool2);
+  pool2.end = ((callback) => {
+    trackedPools.delete(pool2);
+    return callback ? originalEnd(callback) : originalEnd();
+  });
+  pool2.on("error", (err) => {
+    console.error(
+      "[pg pool] idle connection error:",
+      redactConnectionSecrets(err?.message || String(err))
+    );
+  });
+  return pool2;
+}
+async function closeAllPools() {
+  const pools = Array.from(trackedPools);
+  trackedPools.clear();
+  await Promise.all(
+    pools.map(async (pool2) => {
+      try {
+        await pool2.end();
+      } catch (err) {
+        console.error(
+          "[pg pool] close failed:",
+          redactConnectionSecrets(err instanceof Error ? err.message : String(err))
+        );
+      }
+    })
+  );
+}
+function redactConnectionSecrets(message) {
+  return message.replace(/postgres(?:ql)?:\/\/\S+/gi, "postgresql://[redacted]").replace(/(password|pwd)=([^\s&]+)/gi, "$1=[redacted]");
+}
+
+// server/schemaBootstrap.ts
+var UPLOAD_JOBS_OBJECTS = [
+  { kind: "table", name: "imageflow_upload_jobs" },
+  { kind: "column", table: "imageflow_upload_jobs", column: "sharepoint_item_id" },
+  { kind: "index", name: "imageflow_upload_jobs_status_next_idx" },
+  { kind: "index", name: "imageflow_upload_jobs_user_idx" }
+];
+var UPLOAD_HISTORY_OBJECTS = [
+  { kind: "table", name: "imageflow_upload_history" },
+  { kind: "index", name: "imageflow_upload_history_uploaded_at_idx" },
+  { kind: "index", name: "imageflow_upload_history_user_id_idx" }
+];
+var CUSTOM_WORK_ORDER_OBJECTS = [
+  { kind: "table", name: "imageflow_custom_work_orders" }
+];
+var PART_OVERRIDE_OBJECTS = [
+  { kind: "table", name: "imageflow_part_overrides" }
+];
+var DRIVE_MIGRATION_OBJECTS = [
+  { kind: "table", name: "imageflow_drive_migration_runs" },
+  { kind: "table", name: "imageflow_drive_migration_items" },
+  { kind: "index", name: "imageflow_drive_migration_items_claim_idx" }
+];
+var EXCEL_IMPORT_OBJECTS = [
+  { kind: "table", name: "imageflow_excel_imports" },
+  { kind: "index", name: "imageflow_excel_imports_imported_at_idx" }
+];
+var REQUIRED_OBJECTS = [
+  ...UPLOAD_JOBS_OBJECTS,
+  ...UPLOAD_HISTORY_OBJECTS,
+  ...CUSTOM_WORK_ORDER_OBJECTS,
+  ...PART_OVERRIDE_OBJECTS,
+  ...DRIVE_MIGRATION_OBJECTS,
+  ...EXCEL_IMPORT_OBJECTS
+];
+var PG_TRGM_DISABLED_LOG = "[DB] ImageFlow search remains functional. Trigram indexes were not created. Contains and fuzzy searches may be slower.";
+var SchemaValidationError = class extends Error {
+  constructor(missing) {
+    super(`Missing required database objects: ${missing.join(", ")}`);
+    this.missing = missing;
+    this.name = "SchemaValidationError";
+  }
+  status = 503;
+};
+function explicitTrue(value) {
+  const raw = (value ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+function explicitFalse(value) {
+  const raw = (value ?? "").trim().toLowerCase();
+  return raw === "0" || raw === "false" || raw === "no" || raw === "off";
+}
+function startupDdlEnabled(env = process.env) {
+  if (explicitTrue(env.RUN_STARTUP_DDL)) return true;
+  if (explicitFalse(env.RUN_STARTUP_DDL)) return false;
+  return (env.NODE_ENV || "").trim() !== "production";
+}
+function pgTrgmEnabled(env = process.env) {
+  return explicitTrue(env.ENABLE_PG_TRGM);
+}
+function formatRequiredObject(obj) {
+  if (obj.kind === "table") return `table ${obj.name}`;
+  if (obj.kind === "column") return `column ${obj.table}.${obj.column}`;
+  return `index ${obj.name}`;
+}
+async function findMissingObjects(client, objects) {
+  const missing = [];
+  for (const obj of objects) {
+    if (obj.kind === "table") {
+      const res = await client.query(
+        `SELECT 1
+           FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE c.relname = $1
+            AND c.relkind = 'r'
+            AND n.nspname = ANY (current_schemas(false))
+          LIMIT 1`,
+        [obj.name]
+      );
+      if (!res.rowCount) missing.push(formatRequiredObject(obj));
+    } else if (obj.kind === "column") {
+      const res = await client.query(
+        `SELECT 1
+           FROM information_schema.columns
+          WHERE table_name = $1
+            AND column_name = $2
+            AND table_schema = ANY (current_schemas(false))
+          LIMIT 1`,
+        [obj.table, obj.column]
+      );
+      if (!res.rowCount) missing.push(formatRequiredObject(obj));
+    } else {
+      const res = await client.query(
+        `SELECT 1
+           FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE c.relname = $1
+            AND c.relkind = 'i'
+            AND n.nspname = ANY (current_schemas(false))
+          LIMIT 1`,
+        [obj.name]
+      );
+      if (!res.rowCount) missing.push(formatRequiredObject(obj));
+    }
+  }
+  return missing;
+}
+async function assertObjects(client, objects) {
+  const missing = await findMissingObjects(client, objects);
+  if (missing.length) throw new SchemaValidationError(missing);
+}
+function logSchemaMode(env = process.env, log2 = console.log) {
+  if (startupDdlEnabled(env)) {
+    log2("[DB] RUN_STARTUP_DDL is enabled. Schema changes run on first use of each ImageFlow table.");
+  } else {
+    log2(
+      "[DB] RUN_STARTUP_DDL is not enabled. Startup validates required objects and does not change schema. Apply schema with npm run db:deploy."
+    );
+  }
+  if (!pgTrgmEnabled(env)) {
+    log2(PG_TRGM_DISABLED_LOG);
+    return;
+  }
+  if (!startupDdlEnabled(env)) {
+    log2("[DB] ENABLE_PG_TRGM=true. Process startup will not create pg_trgm. npm run db:deploy applies it.");
+    return;
+  }
+  log2(
+    "[DB] ENABLE_PG_TRGM=true. pg_trgm is applied by npm run db:deploy. This application defines no trigram indexes."
+  );
+}
+
 // server/excelParser.ts
 import { readSheet } from "read-excel-file/node";
 import { readdirSync } from "fs";
@@ -1256,8 +1669,8 @@ var __filename = fileURLToPath2(import.meta.url);
 var __dirname = dirname2(__filename);
 var cachedData = null;
 var currentFileName = null;
-async function parseExcelFile(filePath) {
-  const rows = await readSheet(filePath);
+async function parseExcelFile(input) {
+  const rows = await readSheet(input);
   const workOrderData = [];
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i];
@@ -1321,6 +1734,17 @@ async function reloadExcelData() {
     return { success: false, error: error.message || String(error) };
   }
 }
+async function loadExcelFromBuffer(buffer, fileName) {
+  try {
+    const data = await parseExcelFile(buffer);
+    cachedData = data;
+    currentFileName = fileName;
+    return { success: true, fileName, rowsProcessed: data.length };
+  } catch (error) {
+    console.error("Error loading uploaded Excel data:", error);
+    return { success: false, error: error.message || String(error) };
+  }
+}
 function getWorkOrderData() {
   return cachedData || [];
 }
@@ -1366,6 +1790,147 @@ function getAllWorkOrders() {
 
 // server/aceSso.ts
 import { createHmac, timingSafeEqual } from "crypto";
+
+// server/azureAppServiceAuth.ts
+var OBJECT_ID_TYPES = [
+  "http://schemas.microsoft.com/identity/claims/objectidentifier",
+  "oid"
+];
+var EMAIL_TYPES = [
+  "preferred_username",
+  "email",
+  "upn",
+  "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
+  "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn"
+];
+var NAME_TYPES = [
+  "name",
+  "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name"
+];
+var GROUP_TYPES = [
+  "groups",
+  "http://schemas.microsoft.com/ws/2008/06/identity/claims/groups"
+];
+var ROLE_TYPES = [
+  "roles",
+  "role",
+  "http://schemas.microsoft.com/ws/2008/06/identity/claims/role"
+];
+var PREFERRED_USERNAME_TYPES = ["preferred_username"];
+function resolveAuthMode(env = process.env) {
+  const raw = (env.AUTH_MODE ?? "legacy").trim().toLowerCase();
+  if (raw === "" || raw === "legacy" || raw === "portainer") return "legacy";
+  if (raw === "azure-app-service" || raw === "azure") return "azure-app-service";
+  throw new Error('AUTH_MODE must be "legacy" or "azure-app-service"');
+}
+var GUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var GROUP_OBJECT_ID_PATTERN = GUID_PATTERN;
+var BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+function configuredGroupIds(env = process.env) {
+  const raw = [env.AZURE_AUTH_GROUP_IDS, env.AZURE_AUTH_GROUP_ID].filter(Boolean).join(",");
+  const ids = raw.split(/[,\s]+/).map((part) => part.trim()).filter(Boolean).filter((part) => GROUP_OBJECT_ID_PATTERN.test(part));
+  return Array.from(new Set(ids));
+}
+function readPrincipalHeader(headers) {
+  if (!headers) return void 0;
+  const raw = headers["x-ms-client-principal"];
+  if (Array.isArray(raw)) return raw[0];
+  return raw;
+}
+function isAnonymousHealthPath(path3) {
+  return path3 === "/health/live" || path3 === "/health/ready";
+}
+function decodePrincipalJson(header) {
+  const trimmed = header.trim();
+  if (!trimmed || trimmed.length > 1e5 || !BASE64_PATTERN.test(trimmed)) return null;
+  let json;
+  try {
+    json = Buffer.from(trimmed, "base64").toString("utf8");
+  } catch {
+    return null;
+  }
+  if (!json.trim().startsWith("{")) return null;
+  try {
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+}
+function claimList(payload) {
+  if (!payload || typeof payload !== "object") return [];
+  const claims = payload.claims;
+  if (!Array.isArray(claims)) return [];
+  return claims.filter((claim) => {
+    return !!claim && typeof claim === "object" && typeof claim.typ === "string";
+  });
+}
+function firstClaim(claims, types) {
+  const wanted = new Set(types.map((type) => type.toLowerCase()));
+  for (const claim of claims) {
+    if (!wanted.has(claim.typ.toLowerCase())) continue;
+    if (typeof claim.val === "string" && claim.val.trim()) return claim.val.trim();
+  }
+  return null;
+}
+function multiValueClaims(claims, types, splitValues = true) {
+  const wanted = new Set(types.map((type) => type.toLowerCase()));
+  const valuesOut = [];
+  for (const claim of claims) {
+    if (!wanted.has(claim.typ.toLowerCase())) continue;
+    const values = Array.isArray(claim.val) ? claim.val : [claim.val];
+    for (const value of values) {
+      if (typeof value !== "string") continue;
+      if (!splitValues) {
+        if (value.trim()) valuesOut.push(value.trim());
+        continue;
+      }
+      for (const part of value.split(/[,\s]+/)) {
+        if (part.trim()) valuesOut.push(part.trim());
+      }
+    }
+  }
+  return Array.from(new Set(valuesOut));
+}
+function groupClaims(claims) {
+  return multiValueClaims(claims, GROUP_TYPES);
+}
+function roleClaims(claims) {
+  return multiValueClaims(claims, ROLE_TYPES, false);
+}
+function principalFromPayload(payload) {
+  const claims = claimList(payload);
+  const objectId = firstClaim(claims, OBJECT_ID_TYPES);
+  if (!objectId || !GUID_PATTERN.test(objectId)) return null;
+  const authType = payload && typeof payload === "object" && typeof payload.auth_typ === "string" ? payload.auth_typ : null;
+  const email = firstClaim(claims, EMAIL_TYPES);
+  const name = firstClaim(claims, NAME_TYPES);
+  return {
+    objectId,
+    userId: objectId,
+    email,
+    preferredUsername: firstClaim(claims, PREFERRED_USERNAME_TYPES),
+    name,
+    displayName: name,
+    provider: authType,
+    roles: roleClaims(claims),
+    groups: groupClaims(claims),
+    authType
+  };
+}
+function authorizeAzurePrincipal(header, env = process.env) {
+  if (!header?.trim()) return { ok: false, status: 401, error: "malformed_principal" };
+  const payload = decodePrincipalJson(header);
+  const principal = payload ? principalFromPayload(payload) : null;
+  if (!principal) return { ok: false, status: 401, error: "malformed_principal" };
+  const allowed = configuredGroupIds(env);
+  if (allowed.length === 0) return { ok: false, status: 403, error: "group_not_configured" };
+  if (!principal.groups.some((group) => allowed.includes(group))) {
+    return { ok: false, status: 403, error: "group_not_authorized" };
+  }
+  return { ok: true, principal };
+}
+
+// server/aceSso.ts
 var SSO_COOKIE = "ace_sso";
 var SSO_JWT_EXPIRY_SECONDS = 8 * 60 * 60;
 var SSO_REFRESH_THRESHOLD_SECONDS = 2 * 60 * 60;
@@ -1473,6 +2038,17 @@ function hasAppAccess(payload, app2) {
   if (!payload) return false;
   return payload.apps?.includes(app2) ?? false;
 }
+function isImageflowAdminUser(user) {
+  if (!user) return false;
+  if (user.id === "local-dev" || user.sub === "local-dev") return true;
+  const emails = (process.env.IMAGEFLOW_ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
+  if (user.email && emails.includes(user.email.toLowerCase())) return true;
+  const groupIds = (process.env.IMAGEFLOW_ADMIN_GROUP_IDS || "").split(/[,\s]+/).map((e) => e.trim()).filter(Boolean);
+  if (groupIds.length && (user.groups || []).some((g) => groupIds.includes(g))) {
+    return true;
+  }
+  return [...user.groups || [], ...user.roles || []].some((g) => /admin/i.test(g));
+}
 function refreshSsoTokenIfNeeded(token, payload, res) {
   try {
     const secret = process.env.SSO_JWT_SECRET;
@@ -1514,9 +2090,47 @@ function tryAceSsoFromRequest(req, res) {
   refreshSsoTokenIfNeeded(token, payload, res);
   return payload;
 }
+function syntheticLocalUserAllowed(env = process.env) {
+  if ((env.NODE_ENV || "").trim().toLowerCase() === "production") return false;
+  const raw = env.ENABLE_LOCAL_DEV_USER?.trim().toLowerCase();
+  if (raw === "0" || raw === "false" || raw === "off" || raw === "no") return false;
+  return true;
+}
+function applyAzurePrincipal(req, principal, app2) {
+  req.aceSsoUser = {
+    id: principal.objectId,
+    sub: principal.objectId,
+    email: principal.email || "",
+    name: principal.name || "",
+    groups: principal.groups,
+    roles: principal.roles,
+    apps: [app2]
+  };
+}
 function requireAceSsoApp(app2) {
   return (req, res, next) => {
+    let mode;
+    try {
+      mode = resolveAuthMode();
+    } catch {
+      res.status(500).json({ error: "Invalid AUTH_MODE" });
+      return;
+    }
+    if (mode === "azure-app-service") {
+      const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      applyAzurePrincipal(req, result.principal, app2);
+      next();
+      return;
+    }
     if (!isSsoEnabled()) {
+      if (!syntheticLocalUserAllowed()) {
+        res.status(500).json({ error: "sso_not_configured" });
+        return;
+      }
       req.aceSsoUser = {
         id: "local-dev",
         sub: "local-dev",
@@ -1530,18 +2144,21 @@ function requireAceSsoApp(app2) {
     if (!payload) {
       const loginUrl = buildSsoLoginUrl(req);
       if (loginUrl) {
-        return res.status(401).json({
+        res.status(401).json({
           error: "Unauthorized",
           ssoLoginUrl: loginUrl
         });
+        return;
       }
-      return res.status(401).json({ error: "Unauthorized" });
+      res.status(401).json({ error: "Unauthorized" });
+      return;
     }
     if (!hasAppAccess(payload, app2)) {
-      return res.status(403).json({
+      res.status(403).json({
         error: "Forbidden",
         message: "You do not have access to this application."
       });
+      return;
     }
     next();
   };
@@ -1564,10 +2181,32 @@ function isPublicStaticPath(pathname) {
 }
 function requireAceSsoSpa(app2) {
   return (req, res, next) => {
-    if (req.path.startsWith("/api/") || req.path === "/health") return next();
+    if (req.path.startsWith("/api/")) return next();
+    let mode = "legacy";
+    try {
+      mode = resolveAuthMode();
+    } catch {
+      res.status(500).send("Invalid AUTH_MODE");
+      return;
+    }
+    if (mode === "azure-app-service") {
+      if (isAnonymousHealthPath(req.path)) return next();
+      const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
+      if (!result.ok) {
+        res.status(result.status).send(result.error);
+        return;
+      }
+      applyAzurePrincipal(req, result.principal, app2);
+      return next();
+    }
+    if (req.path === "/health" || req.path.startsWith("/health/")) return next();
     if (isPublicStaticPath(req.path)) return next();
     if (req.method !== "GET" && req.method !== "HEAD") return next();
     if (!isSsoEnabled()) {
+      if (!syntheticLocalUserAllowed()) {
+        res.status(500).send("SSO is not configured");
+        return;
+      }
       return next();
     }
     const payload = tryAceSsoFromRequest(req, res);
@@ -1593,6 +2232,14 @@ function safeSpaNextPath(nextPath) {
 }
 function registerAceSsoRoutes(app2, appSlug = "imageflow") {
   app2.get("/api/auth/sso/callback", (req, res) => {
+    try {
+      if (resolveAuthMode() === "azure-app-service") {
+        const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
+        if (!result.ok) return res.status(result.status).json({ error: result.error });
+      }
+    } catch {
+      return res.status(500).json({ error: "Invalid AUTH_MODE" });
+    }
     const rawToken = req.query.ace_token;
     const safeNext = safeSpaNextPath(req.query.next);
     if (!rawToken) return res.redirect(safeNext);
@@ -1607,7 +2254,40 @@ function registerAceSsoRoutes(app2, appSlug = "imageflow") {
     res.redirect(safeNext);
   });
   app2.get("/api/auth/sso/session", (req, res) => {
+    let mode = "legacy";
+    try {
+      mode = resolveAuthMode();
+    } catch {
+      res.status(500).json({ error: "Invalid AUTH_MODE" });
+      return;
+    }
+    if (mode === "azure-app-service") {
+      const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
+      if (!result.ok) {
+        res.status(result.status).json({ authenticated: false, error: result.error });
+        return;
+      }
+      applyAzurePrincipal(req, result.principal, appSlug);
+      res.json({
+        authenticated: true,
+        via: "azure-app-service",
+        ssoEnabled: false,
+        user: {
+          id: result.principal.objectId,
+          email: result.principal.email,
+          name: result.principal.name,
+          groups: result.principal.groups,
+          roles: result.principal.roles,
+          apps: [appSlug],
+          isAdmin: isImageflowAdminUser(req.aceSsoUser)
+        }
+      });
+      return;
+    }
     if (!isSsoEnabled()) {
+      if (!syntheticLocalUserAllowed()) {
+        return res.status(500).json({ authenticated: false, error: "sso_not_configured" });
+      }
       return res.json({
         authenticated: true,
         via: "disabled",
@@ -1617,7 +2297,8 @@ function registerAceSsoRoutes(app2, appSlug = "imageflow") {
           email: "local@aceelectronics.com",
           name: "Local User",
           groups: [],
-          apps: [appSlug]
+          apps: [appSlug],
+          isAdmin: true
         }
       });
     }
@@ -1632,7 +2313,8 @@ function registerAceSsoRoutes(app2, appSlug = "imageflow") {
           email: payload.email,
           name: payload.name,
           groups: payload.groups ?? [],
-          apps: payload.apps ?? []
+          apps: payload.apps ?? [],
+          isAdmin: isImageflowAdminUser(payload)
         }
       });
     }
@@ -1646,12 +2328,34 @@ function registerAceSsoRoutes(app2, appSlug = "imageflow") {
     }
     res.json({ authenticated: false, ssoEnabled: true });
   });
-  app2.post("/api/auth/sso/logout", (_req, res) => {
+  const azureLogoutAllowed = (req, res) => {
+    try {
+      if (resolveAuthMode() !== "azure-app-service") return true;
+    } catch {
+      res.status(500).json({ error: "Invalid AUTH_MODE" });
+      return false;
+    }
+    const result = authorizeAzurePrincipal(readPrincipalHeader(req.headers));
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return false;
+    }
+    return true;
+  };
+  app2.post("/api/auth/sso/logout", (req, res) => {
+    if (!azureLogoutAllowed(req, res)) return;
     clearAceSsoCookie(res);
     res.json({ ok: true });
   });
-  app2.get("/api/auth/sso/logout", (_req, res) => {
+  app2.get("/api/auth/sso/logout", (req, res) => {
+    if (!azureLogoutAllowed(req, res)) return;
     clearAceSsoCookie(res);
+    try {
+      if (resolveAuthMode() === "azure-app-service") {
+        return res.redirect("/.auth/logout?post_logout_redirect_uri=/");
+      }
+    } catch {
+    }
     const ssoBase = process.env.SSO_LOGIN_URL;
     if (ssoBase) return res.redirect(ssoBase);
     res.redirect("/");
@@ -1660,12 +2364,12 @@ function registerAceSsoRoutes(app2, appSlug = "imageflow") {
 
 // server/db.ts
 import { drizzle } from "drizzle-orm/node-postgres";
-import pg from "pg";
 
 // shared/schema.ts
 var schema_exports = {};
 __export(schema_exports, {
   UPLOAD_JOB_STATUSES: () => UPLOAD_JOB_STATUSES,
+  excelImports: () => excelImports,
   insertUserSchema: () => insertUserSchema,
   uploadHistory: () => uploadHistory,
   uploadJobs: () => uploadJobs,
@@ -1673,6 +2377,7 @@ __export(schema_exports, {
 });
 import { sql } from "drizzle-orm";
 import {
+  boolean,
   customType,
   index,
   integer,
@@ -1758,25 +2463,36 @@ var uploadJobs = pgTable(
     index("imageflow_upload_jobs_user_idx").on(t.userId)
   ]
 );
+var excelImports = pgTable(
+  "imageflow_excel_imports",
+  {
+    id: text("id").primaryKey(),
+    importedAt: timestamp("imported_at", { withTimezone: true }).notNull().defaultNow(),
+    fileName: text("file_name").notNull(),
+    sizeBytes: integer("size_bytes").notNull().default(0),
+    rowsProcessed: integer("rows_processed").notNull().default(0),
+    success: boolean("success").notNull().default(false),
+    error: text("error"),
+    userId: text("user_id").notNull(),
+    userEmail: text("user_email").notNull(),
+    userName: text("user_name").notNull()
+  },
+  (t) => [index("imageflow_excel_imports_imported_at_idx").on(t.importedAt)]
+);
 
 // server/db.ts
-var { Pool } = pg;
 var pool = null;
 var db = null;
 var ensurePromise = null;
 function isDatabaseConfigured() {
-  return Boolean(process.env.DATABASE_URL?.trim());
+  return resolveDatabaseUrlSource() !== null;
 }
 function getDb() {
   if (!isDatabaseConfigured()) {
     throw new Error("DATABASE_URL is not set \u2014 upload history requires Postgres");
   }
   if (!pool) {
-    pool = new Pool({
-      connectionString: process.env.DATABASE_URL.trim(),
-      ssl: process.env.DATABASE_SSL === "true" ? { rejectUnauthorized: false } : void 0,
-      max: 8
-    });
+    pool = createPgPool({ max: 8 });
     db = drizzle(pool, { schema: schema_exports });
   }
   return db;
@@ -1792,6 +2508,10 @@ async function ensureUploadJobsTable() {
     ensureJobsPromise = (async () => {
       const client = await getPool().connect();
       try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, UPLOAD_JOBS_OBJECTS);
+          return;
+        }
         await client.query("SELECT pg_advisory_lock($1)", [874203152]);
         try {
           if (!await tableExists(client, "imageflow_upload_jobs")) {
@@ -1865,9 +2585,19 @@ async function ensureUploadHistoryTable() {
     ensurePromise = (async () => {
       const client = await getPool().connect();
       try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, UPLOAD_HISTORY_OBJECTS);
+          return;
+        }
         await client.query("SELECT pg_advisory_lock($1)", [874203151]);
         try {
           if (await tableExists(client, "imageflow_upload_history")) {
+            await client.query(`
+              CREATE INDEX IF NOT EXISTS imageflow_upload_history_uploaded_at_idx
+                ON imageflow_upload_history (uploaded_at DESC);
+              CREATE INDEX IF NOT EXISTS imageflow_upload_history_user_id_idx
+                ON imageflow_upload_history (user_id);
+            `);
             return;
           }
           try {
@@ -1893,6 +2623,12 @@ async function ensureUploadHistoryTable() {
             const msg = String(err?.message || "");
             if (code === "23505" || msg.includes("pg_type_typname_nsp_index") || msg.includes("already exists")) {
               if (await tableExists(client, "imageflow_upload_history")) {
+                await client.query(`
+                  CREATE INDEX IF NOT EXISTS imageflow_upload_history_uploaded_at_idx
+                    ON imageflow_upload_history (uploaded_at DESC);
+                  CREATE INDEX IF NOT EXISTS imageflow_upload_history_user_id_idx
+                    ON imageflow_upload_history (user_id);
+                `);
                 return;
               }
             }
@@ -1918,10 +2654,100 @@ async function ensureUploadHistoryTable() {
   await ensurePromise;
 }
 
-// server/uploadHistory.ts
+// server/excelImports.ts
 import { randomUUID as randomUUID2 } from "crypto";
-import { desc, eq } from "drizzle-orm";
+import { desc } from "drizzle-orm";
+var ensurePromise2 = null;
+async function ensureExcelImportsTable() {
+  if (!isDatabaseConfigured()) return;
+  if (!ensurePromise2) {
+    ensurePromise2 = (async () => {
+      const client = await getPool().connect();
+      try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, EXCEL_IMPORT_OBJECTS);
+          return;
+        }
+        await client.query("SELECT pg_advisory_lock($1)", [874203155]);
+        try {
+          await client.query(`
+            CREATE TABLE IF NOT EXISTS imageflow_excel_imports (
+              id text PRIMARY KEY,
+              imported_at timestamptz NOT NULL DEFAULT now(),
+              file_name text NOT NULL,
+              size_bytes integer NOT NULL DEFAULT 0,
+              rows_processed integer NOT NULL DEFAULT 0,
+              success boolean NOT NULL DEFAULT false,
+              error text,
+              user_id text NOT NULL,
+              user_email text NOT NULL,
+              user_name text NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS imageflow_excel_imports_imported_at_idx
+              ON imageflow_excel_imports (imported_at DESC);
+          `);
+        } finally {
+          await client.query("SELECT pg_advisory_unlock($1)", [874203155]);
+        }
+      } finally {
+        client.release();
+      }
+    })().catch((err) => {
+      ensurePromise2 = null;
+      throw err;
+    });
+  }
+  await ensurePromise2;
+}
 function toDto(row) {
+  return {
+    id: row.id,
+    importedAt: row.importedAt.toISOString(),
+    fileName: row.fileName,
+    sizeBytes: row.sizeBytes,
+    rowsProcessed: row.rowsProcessed,
+    success: row.success,
+    error: row.error ?? null,
+    userId: row.userId,
+    userEmail: row.userEmail,
+    userName: row.userName
+  };
+}
+async function recordExcelImport(entry) {
+  if (!isDatabaseConfigured()) {
+    console.warn("[excelImports] DATABASE_URL not set \u2014 skipping import audit row");
+    return null;
+  }
+  await ensureExcelImportsTable();
+  const db2 = getDb();
+  const [row] = await db2.insert(excelImports).values({
+    id: randomUUID2(),
+    fileName: entry.fileName,
+    sizeBytes: entry.sizeBytes,
+    rowsProcessed: entry.rowsProcessed,
+    success: entry.success,
+    error: entry.error ?? null,
+    userId: entry.userId,
+    userEmail: entry.userEmail,
+    userName: entry.userName
+  }).returning();
+  return row ? toDto(row) : null;
+}
+async function listExcelImports(options = {}) {
+  if (!isDatabaseConfigured()) {
+    throw new Error("DATABASE_URL is not set \u2014 import history requires Postgres");
+  }
+  await ensureExcelImportsTable();
+  const db2 = getDb();
+  const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
+  const rows = await db2.select().from(excelImports).orderBy(desc(excelImports.importedAt)).limit(limit);
+  return rows.map(toDto);
+}
+
+// server/uploadHistory.ts
+import { randomUUID as randomUUID3 } from "crypto";
+import { desc as desc2, eq } from "drizzle-orm";
+function toDto2(row) {
   return {
     id: row.id,
     uploadedAt: row.uploadedAt.toISOString(),
@@ -1946,7 +2772,7 @@ async function recordUploadHistory(entry) {
   await ensureUploadHistoryTable();
   const db2 = getDb();
   const [row] = await db2.insert(uploadHistory).values({
-    id: randomUUID2(),
+    id: randomUUID3(),
     workOrderNumber: entry.workOrderNumber,
     partNumber: entry.partNumber,
     rev: entry.rev,
@@ -1959,7 +2785,7 @@ async function recordUploadHistory(entry) {
     userEmail: entry.userEmail,
     userName: entry.userName
   }).returning();
-  return row ? toDto(row) : null;
+  return row ? toDto2(row) : null;
 }
 async function listUploadHistory(options) {
   if (!isDatabaseConfigured()) {
@@ -1968,8 +2794,8 @@ async function listUploadHistory(options) {
   await ensureUploadHistoryTable();
   const db2 = getDb();
   const limit = Math.min(Math.max(options.limit ?? 200, 1), 1e3);
-  const rows = options.userId ? await db2.select().from(uploadHistory).where(eq(uploadHistory.userId, options.userId)).orderBy(desc(uploadHistory.uploadedAt)).limit(limit) : await db2.select().from(uploadHistory).orderBy(desc(uploadHistory.uploadedAt)).limit(limit);
-  return rows.map(toDto);
+  const rows = options.userId ? await db2.select().from(uploadHistory).where(eq(uploadHistory.userId, options.userId)).orderBy(desc2(uploadHistory.uploadedAt)).limit(limit) : await db2.select().from(uploadHistory).orderBy(desc2(uploadHistory.uploadedAt)).limit(limit);
+  return rows.map(toDto2);
 }
 
 // server/uploadJobs.ts
@@ -2341,6 +3167,140 @@ async function getUploadStats(windowDays = 7) {
 // server/uploadWorker.ts
 import cron from "node-cron";
 
+// server/jobs.ts
+var stops = [];
+var stopped = false;
+function isSchedulingStopped() {
+  return stopped;
+}
+function trackStop(fn) {
+  stops.push(fn);
+}
+async function stopScheduling() {
+  stopped = true;
+  const fns = stops.splice(0, stops.length);
+  for (const fn of fns) {
+    try {
+      await fn();
+    } catch (err) {
+      console.error(
+        "[cron] stop failed",
+        redactConnectionSecrets(err instanceof Error ? err.message : String(err))
+      );
+    }
+  }
+}
+async function defaultConnect() {
+  return getPool().connect();
+}
+function failureLine(job, started3, err) {
+  const detail = redactConnectionSecrets(err instanceof Error ? err.message : String(err));
+  return `[cron] ${job} failure runtimeMs=${Date.now() - started3} ${detail}`;
+}
+async function runWithAdvisoryLock(job, key, fn, connect = defaultConnect) {
+  const started3 = Date.now();
+  console.log(`[cron] ${job} start`);
+  if (stopped) {
+    console.log(`[cron] ${job} lock skipped`);
+    return "stopped";
+  }
+  if (!isDatabaseConfigured()) {
+    console.error(failureLine(job, started3, new Error("DATABASE_URL is not set")));
+    return "failed";
+  }
+  let client;
+  try {
+    client = await connect();
+  } catch (err) {
+    console.error(failureLine(job, started3, err));
+    return "failed";
+  }
+  let locked = false;
+  try {
+    const res = await client.query("SELECT pg_try_advisory_lock($1) AS locked", [key]);
+    locked = Boolean(res.rows[0]?.locked);
+    if (!locked) {
+      console.log(`[cron] ${job} lock skipped`);
+      return "skipped";
+    }
+    console.log(`[cron] ${job} lock acquired`);
+    await fn();
+    console.log(`[cron] ${job} complete runtimeMs=${Date.now() - started3}`);
+    return "ran";
+  } catch (err) {
+    console.error(failureLine(job, started3, err));
+    return "failed";
+  } finally {
+    if (locked) {
+      try {
+        await client.query("SELECT pg_advisory_unlock($1)", [key]);
+      } catch (err) {
+        console.error(failureLine(job, started3, err));
+      }
+    }
+    client.release();
+  }
+}
+async function acquireJobLock(job, key, connect = defaultConnect) {
+  const started3 = Date.now();
+  console.log(`[cron] ${job} start`);
+  if (stopped) {
+    console.log(`[cron] ${job} lock skipped`);
+    return null;
+  }
+  if (!isDatabaseConfigured()) {
+    console.error(failureLine(job, started3, new Error("DATABASE_URL is not set")));
+    return null;
+  }
+  let client;
+  try {
+    client = await connect();
+  } catch (err) {
+    console.error(failureLine(job, started3, err));
+    return null;
+  }
+  let locked = false;
+  try {
+    const res = await client.query("SELECT pg_try_advisory_lock($1) AS locked", [key]);
+    locked = Boolean(res.rows[0]?.locked);
+  } catch (err) {
+    client.release();
+    console.error(failureLine(job, started3, err));
+    return null;
+  }
+  if (!locked) {
+    client.release();
+    console.log(`[cron] ${job} lock skipped`);
+    return null;
+  }
+  console.log(`[cron] ${job} lock acquired`);
+  let released = false;
+  const release = async (error) => {
+    if (released) return;
+    released = true;
+    try {
+      await client.query("SELECT pg_advisory_unlock($1)", [key]);
+      if (error) console.error(failureLine(job, started3, error));
+      else console.log(`[cron] ${job} complete runtimeMs=${Date.now() - started3}`);
+    } catch (err) {
+      console.error(failureLine(job, started3, err));
+    } finally {
+      client.release();
+    }
+  };
+  trackStop(() => release());
+  return { release };
+}
+function trackInterval(timer) {
+  trackStop(() => clearInterval(timer));
+}
+function trackTimeout(timer) {
+  trackStop(() => clearTimeout(timer));
+}
+function trackCron(task) {
+  trackStop(() => task.stop());
+}
+
 // server/uploadErrors.ts
 var BLOCKED_PATTERNS = [
   /Missing required env var/i,
@@ -2357,6 +3317,7 @@ var PERMANENT_PATTERNS = [
   /Failed to create folder .* \(400\)/i
 ];
 function classifyUploadError(err) {
+  if (err instanceof IntegrationDisabledError) return "blocked";
   if (err instanceof SharePointCheckinError) return "checkin";
   const message = err instanceof Error ? err.message : String(err);
   if (BLOCKED_PATTERNS.some((re) => re.test(message))) return "blocked";
@@ -2372,6 +3333,8 @@ var HEARTBEAT_MS = 6e4;
 var PROBE_EVERY_MS = 6e4;
 var PURGE_EVERY_MS = 60 * 60 * 1e3;
 var NIGHTLY_SWEEP_CRON = "15 2 * * *";
+var UPLOAD_WORKER_LOCK = 874203202;
+var CHECKIN_SWEEP_LOCK = 874203203;
 var started = false;
 var active = 0;
 var activeCheckins = 0;
@@ -2567,20 +3530,37 @@ function kickUploadWorker() {
 }
 function startUploadWorker() {
   if (started) return;
+  if (!isJobEnabled("IMAGEFLOW_UPLOAD_WORKER")) {
+    console.log("[cron] uploadWorker disabled");
+    return;
+  }
   if (!isDatabaseConfigured()) {
     console.warn("[upload] DATABASE_URL not set \u2014 staging queue disabled; legacy sync upload only");
     return;
   }
-  if (process.env.IMAGEFLOW_UPLOAD_WORKER === "false") {
-    console.warn("[upload] IMAGEFLOW_UPLOAD_WORKER=false \u2014 worker not started in this process");
-    return;
-  }
+  void startUploadWorkerLocked();
+}
+async function startUploadWorkerLocked() {
+  if (started) return;
+  const lock = await acquireJobLock("uploadWorker", UPLOAD_WORKER_LOCK);
+  if (!lock) return;
   started = true;
   console.log(`[upload] worker started (concurrency=${CONCURRENCY})`);
-  setInterval(() => void drain(), POLL_MS).unref();
-  cron.schedule(NIGHTLY_SWEEP_CRON, () => void runCheckinSweep("recent"), {
-    timezone: "America/New_York"
-  });
+  const poll = setInterval(() => void drain(), POLL_MS);
+  poll.unref();
+  trackInterval(poll);
+  if (isJobEnabled("ENABLE_UPLOAD_CHECKIN_SWEEP")) {
+    const task = cron.schedule(NIGHTLY_SWEEP_CRON, () => {
+      void runWithAdvisoryLock("uploadCheckinSweep", CHECKIN_SWEEP_LOCK, async () => {
+        await runCheckinSweep("recent");
+      });
+    }, {
+      timezone: "America/New_York"
+    });
+    trackCron(task);
+  } else {
+    console.log("[cron] uploadCheckinSweep disabled");
+  }
   void drain();
 }
 function getUploadWorkerStatus() {
@@ -2595,7 +3575,7 @@ function getUploadWorkerStatus() {
 }
 
 // server/driveMigration.ts
-import { randomUUID as randomUUID3 } from "crypto";
+import { randomUUID as randomUUID4 } from "crypto";
 
 // server/googleDriveReader.ts
 import { createSign as createSign2 } from "crypto";
@@ -2626,6 +3606,14 @@ function loadKey() {
     return cachedKey = null;
   }
 }
+function googleDriveCredentialsPresent(env = process.env) {
+  return Boolean(env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim());
+}
+function isGoogleDriveIntegrationEnabled(env = process.env) {
+  const flag = env.ENABLE_GOOGLE_DRIVE?.trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+  return isIntegrationEnabled("ENABLE_GOOGLE_DRIVE", googleDriveCredentialsPresent(env), env);
+}
 function getDriveReaderStatus() {
   const key = loadKey();
   return { configured: Boolean(key), serviceAccountEmail: key?.client_email ?? null };
@@ -2634,6 +3622,12 @@ function base64Url2(input) {
   return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 async function getToken() {
+  if (!isGoogleDriveIntegrationEnabled()) {
+    throw new IntegrationDisabledError(
+      "google-drive",
+      "Google Drive is disabled. Set GOOGLE_SERVICE_ACCOUNT_JSON and ENABLE_GOOGLE_DRIVE=true outside Replit."
+    );
+  }
   if (cachedToken && cachedToken.expiresAt - 6e4 > Date.now()) return cachedToken.token;
   const key = loadKey();
   if (!key) throw new Error("Missing required env var: GOOGLE_SERVICE_ACCOUNT_JSON");
@@ -2739,13 +3733,17 @@ var CONCURRENCY2 = Math.min(Math.max(Number(process.env.IMAGEFLOW_MIGRATION_CONC
 var MAX_ATTEMPTS = 8;
 var BACKOFF_S = [30, 60, 120, 300, 600, 900];
 var IDLE_POLL_MS = 15e3;
-var ensurePromise2 = null;
+var ensurePromise3 = null;
 async function ensureMigrationTables() {
   if (!isDatabaseConfigured()) return;
-  if (!ensurePromise2) {
-    ensurePromise2 = (async () => {
+  if (!ensurePromise3) {
+    ensurePromise3 = (async () => {
       const client = await getPool().connect();
       try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, DRIVE_MIGRATION_OBJECTS);
+          return;
+        }
         await client.query("SELECT pg_advisory_lock($1)", [874203153]);
         try {
           await client.query(`
@@ -2799,11 +3797,11 @@ async function ensureMigrationTables() {
         client.release();
       }
     })().catch((err) => {
-      ensurePromise2 = null;
+      ensurePromise3 = null;
       throw err;
     });
   }
-  await ensurePromise2;
+  await ensurePromise3;
 }
 async function latestRun() {
   const res = await getPool().query(
@@ -2836,7 +3834,7 @@ async function startScan(rootFolderId, skipFolders, startedBy) {
   await getPool().query(
     `UPDATE imageflow_drive_migration_runs SET status = 'cancelled', updated_at = now() WHERE status IN ('scanned','paused')`
   );
-  const id = randomUUID3();
+  const id = randomUUID4();
   await getPool().query(
     `INSERT INTO imageflow_drive_migration_runs (id, status, root_folder_id, skip_folders, started_by)
      VALUES ($1, 'scanning', $2, $3::jsonb, $4)`,
@@ -3033,17 +4031,42 @@ async function retryFailed() {
 var workerActive = false;
 var sweptFolders = /* @__PURE__ */ new Set();
 function kickMigrationWorker() {
-  if (workerActive || !isDatabaseConfigured()) return;
+  if (!isJobEnabled("ENABLE_DRIVE_MIGRATION_WORKER")) return;
+  if (workerActive || !isDatabaseConfigured() || isSchedulingStopped()) return;
   workerActive = true;
-  void workerLoop().catch((err) => console.error("[migration] worker crashed:", err)).finally(() => {
+  void (async () => {
+    const lock = await acquireJobLock("driveMigration", 874203205);
+    if (!lock) return;
+    try {
+      await workerLoop();
+      await lock.release();
+    } catch (err) {
+      console.error("[migration] worker crashed:", err);
+      await lock.release(err);
+    }
+  })().finally(() => {
     workerActive = false;
   });
 }
 function sleep3(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+  return new Promise((resolve2) => {
+    const step = 250;
+    let left = ms;
+    const tick = () => {
+      if (left <= 0 || isSchedulingStopped()) {
+        resolve2();
+        return;
+      }
+      const wait = Math.min(step, left);
+      left -= wait;
+      setTimeout(tick, wait);
+    };
+    tick();
+  });
 }
 async function workerLoop() {
   for (; ; ) {
+    if (isSchedulingStopped()) return;
     const run = (await getPool().query(
       `SELECT * FROM imageflow_drive_migration_runs WHERE status = 'running' ORDER BY created_at DESC LIMIT 1`
     )).rows[0];
@@ -3167,6 +4190,10 @@ async function processItem(item) {
   }
 }
 async function startDriveMigrationWorker() {
+  if (!isJobEnabled("ENABLE_DRIVE_MIGRATION_WORKER")) {
+    console.log("[cron] driveMigration disabled");
+    return;
+  }
   if (!isDatabaseConfigured()) return;
   try {
     await ensureMigrationTables();
@@ -3263,13 +4290,17 @@ function nonPartCodes() {
 function isNonPartCode(code) {
   return nonPartCodes().has(normalize(code)) || NON_PART_RE.test(code);
 }
-var ensurePromise3 = null;
+var ensurePromise4 = null;
 async function ensurePartOverridesTable() {
   if (!isDatabaseConfigured()) return;
-  if (!ensurePromise3) {
-    ensurePromise3 = (async () => {
+  if (!ensurePromise4) {
+    ensurePromise4 = (async () => {
       const client = await getPool().connect();
       try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, PART_OVERRIDE_OBJECTS);
+          return;
+        }
         await client.query("SELECT pg_advisory_lock($1)", [874203154]);
         try {
           await client.query(`
@@ -3295,11 +4326,11 @@ async function ensurePartOverridesTable() {
         client.release();
       }
     })().catch((err) => {
-      ensurePromise3 = null;
+      ensurePromise4 = null;
       throw err;
     });
   }
-  await ensurePromise3;
+  await ensurePromise4;
 }
 function sameKey(a, b) {
   return normalize(a.partNumber) === normalize(b.partNumber) && normalize(a.rev) === normalize(b.rev);
@@ -3392,13 +4423,17 @@ function workOrderKey(wo) {
   const trimmed = wo.trim().toUpperCase().replace(/\s+/g, " ");
   return /[1-9]/.test(trimmed) ? trimmed.replace(/0+$/, "") : trimmed;
 }
-var ensurePromise4 = null;
+var ensurePromise5 = null;
 async function ensureCustomWorkOrdersTable() {
   if (!isDatabaseConfigured()) return;
-  if (!ensurePromise4) {
-    ensurePromise4 = (async () => {
+  if (!ensurePromise5) {
+    ensurePromise5 = (async () => {
       const client = await getPool().connect();
       try {
+        if (!startupDdlEnabled()) {
+          await assertObjects(client, CUSTOM_WORK_ORDER_OBJECTS);
+          return;
+        }
         await client.query("SELECT pg_advisory_lock($1)", [LOCK_KEY]);
         try {
           await client.query(`
@@ -3423,13 +4458,13 @@ async function ensureCustomWorkOrdersTable() {
         client.release();
       }
     })().catch((err) => {
-      ensurePromise4 = null;
+      ensurePromise5 = null;
       throw err;
     });
   }
-  await ensurePromise4;
+  await ensurePromise5;
 }
-function toDto2(r, viewer) {
+function toDto3(r, viewer) {
   return {
     id: r.id,
     workOrderNumber: r.work_order_number,
@@ -3450,7 +4485,7 @@ async function listCustomWorkOrders(viewer) {
   const { rows } = await getPool().query(
     `SELECT ${SELECT_COLUMNS} FROM imageflow_custom_work_orders ORDER BY created_at DESC LIMIT 2000`
   );
-  return rows.map((r) => toDto2(r, viewer));
+  return rows.map((r) => toDto3(r, viewer));
 }
 async function findCustomWorkOrder(workOrder) {
   if (!isDatabaseConfigured() || !workOrder.trim()) return null;
@@ -3459,7 +4494,7 @@ async function findCustomWorkOrder(workOrder) {
     `SELECT ${SELECT_COLUMNS} FROM imageflow_custom_work_orders WHERE work_order_key = $1`,
     [workOrderKey(workOrder)]
   );
-  return rows[0] ? toDto2(rows[0], { userId: null, isAdmin: false }) : null;
+  return rows[0] ? toDto3(rows[0], { userId: null, isAdmin: false }) : null;
 }
 var clip = (v, max) => (v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 async function createCustomWorkOrder(input, viewer) {
@@ -3496,7 +4531,7 @@ async function createCustomWorkOrder(input, viewer) {
     ]
   );
   if (!rows[0]) throw new CustomWorkOrderError(`Custom work order ${workOrderNumber} already exists.`, 409);
-  return toDto2(rows[0], viewer);
+  return toDto3(rows[0], viewer);
 }
 async function deleteCustomWorkOrder(id, viewer) {
   await ensureCustomWorkOrdersTable();
@@ -3535,12 +4570,7 @@ function userIdOf(req) {
   return user?.id || user?.sub || null;
 }
 function isImageflowAdmin(req) {
-  const user = req.aceSsoUser;
-  if (!user) return false;
-  if (user.id === "local-dev") return true;
-  const allow = (process.env.IMAGEFLOW_ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
-  if (user.email && allow.includes(user.email.toLowerCase())) return true;
-  return (user.groups || []).some((g) => /admin/i.test(g));
+  return isImageflowAdminUser(req.aceSsoUser);
 }
 function parseClientInfo(req) {
   const info = {};
@@ -3641,6 +4671,61 @@ var upload = multer({
   limits: { fileSize: MAX_VIDEO_BYTES }
 });
 var requireImageflow = requireAceSsoApp("imageflow");
+var MAX_EXCEL_BYTES = 50 * 1024 * 1024;
+var excelUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_EXCEL_BYTES }
+});
+function acceptExcelFile(req, res, next) {
+  excelUpload.single("excelFile")(req, res, (err) => {
+    if (err?.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({
+        error: "File too large",
+        message: "Excel files must be 50 MB or smaller."
+      });
+    }
+    if (err) return next(err);
+    next();
+  });
+}
+async function handleExcelImport(req, res) {
+  const user = req.aceSsoUser;
+  const fileName = String(req.file?.originalname || "").slice(0, 300);
+  const record = (outcome) => recordExcelImport({
+    fileName: fileName || "unknown",
+    sizeBytes: req.file?.size ?? 0,
+    rowsProcessed: outcome.rowsProcessed,
+    success: outcome.success,
+    error: outcome.error ?? null,
+    userId: userIdOf(req) || "unknown",
+    userEmail: user.email || "unknown",
+    userName: user.name || user.email || "Unknown User"
+  }).catch((err) => {
+    console.warn("[excel-import] audit row failed:", err?.message || err);
+  });
+  if (!req.file) {
+    return res.status(400).json({ error: "No file uploaded", message: "Choose the Open Orders .xlsx file." });
+  }
+  const ext = (fileName.split(".").pop() || "").toLowerCase();
+  if (ext !== "xlsx") {
+    await record({ success: false, rowsProcessed: 0, error: `Rejected file type .${ext || "unknown"}` });
+    return res.status(400).json({ error: "Wrong file type", message: "Upload the Sage Open Orders .xlsx file." });
+  }
+  const result = await loadExcelFromBuffer(req.file.buffer, fileName);
+  if (!result.success) {
+    await record({ success: false, rowsProcessed: 0, error: result.error });
+    return res.status(422).json({ error: "Import failed", message: result.error });
+  }
+  await record({ success: true, rowsProcessed: result.rowsProcessed ?? 0 });
+  res.locals.auditRecord = { type: "excel_import", label: fileName };
+  res.json({
+    success: true,
+    message: "Work-order data updated from uploaded file",
+    fileName: result.fileName,
+    rowsProcessed: result.rowsProcessed,
+    source: "manual upload"
+  });
+}
 function acceptImageFile(req, res, next) {
   upload.single("imageFile")(req, res, (err) => {
     if (err?.code === "LIMIT_FILE_SIZE") {
@@ -3695,8 +4780,14 @@ async function resolveUploadMeta(body) {
 }
 function customWorkOrderError(res, error) {
   if (error instanceof CustomWorkOrderError) return res.status(error.status).json({ error: error.message });
+  if (error instanceof SchemaValidationError) {
+    return res.status(503).json({ error: error.message, missing: error.missing });
+  }
   console.error("[custom-wo] request failed:", error);
   res.status(500).json({ error: error?.message || String(error) });
+}
+function sendIntegrationDisabled(res, integration, message) {
+  return res.status(503).json(integrationDisabledPayload(integration, message));
 }
 async function ensureWorkOrderDataLoaded() {
   if (getAllWorkOrders().length > 0 || !isExcelSyncAvailable()) return;
@@ -3759,6 +4850,9 @@ async function handleImageUpload(req, res) {
     res.locals.auditRecord = { type: "upload", label: fileName };
     res.json(result);
   } catch (error) {
+    if (error instanceof IntegrationDisabledError) {
+      return sendIntegrationDisabled(res, error.integration, error.message);
+    }
     console.error("SharePoint upload error:", error);
     const msg = error.message || "";
     const isAuthFailure = msg.includes("Missing required env var") || msg.includes("Azure token") || msg.includes("UNAUTHORIZED") || msg.includes("401") || msg.includes("403");
@@ -3854,6 +4948,9 @@ async function registerRoutes(app2) {
   app2.post("/api/upload/checkin-sweep", requireImageflow, (req, res) => {
     if (!isImageflowAdmin(req)) return res.status(403).json({ error: "Admin only" });
     if (!isDatabaseConfigured()) return res.status(503).json({ error: "DATABASE_URL not set" });
+    if (!isSharePointIntegrationEnabled()) {
+      return sendIntegrationDisabled(res, "sharepoint", "SharePoint is disabled");
+    }
     const mode = String(req.query.mode || req.body?.mode || "recent") === "full" ? "full" : "recent";
     void runCheckinSweep(mode);
     res.status(202).json({ started: true, mode, lastSweep: getUploadWorkerStatus().lastSweep });
@@ -3869,13 +4966,35 @@ async function registerRoutes(app2) {
     }
     return true;
   };
+  const migrationIntegrationsReady = (res) => {
+    if (!isGoogleDriveIntegrationEnabled()) {
+      sendIntegrationDisabled(
+        res,
+        "google-drive",
+        "Google Drive is disabled. The Replit connector does not run in Azure. Set GOOGLE_SERVICE_ACCOUNT_JSON for the migration."
+      );
+      return false;
+    }
+    if (!isSharePointIntegrationEnabled()) {
+      sendIntegrationDisabled(res, "sharepoint", "SharePoint is disabled");
+      return false;
+    }
+    return true;
+  };
   const migrationError = (res, error) => {
+    if (error instanceof IntegrationDisabledError) {
+      return sendIntegrationDisabled(res, error.integration, error.message);
+    }
+    if (error instanceof SchemaValidationError) {
+      return res.status(503).json({ error: error.message, missing: error.missing });
+    }
     if (error instanceof MigrationConflictError) return res.status(409).json({ error: error.message });
     console.error("[migration] request failed:", error);
     res.status(500).json({ error: error?.message || String(error) });
   };
   app2.get("/api/admin/drive-migration", requireImageflow, async (req, res) => {
     if (!isImageflowAdmin(req)) return res.status(403).json({ error: "Admin only" });
+    if (!migrationIntegrationsReady(res)) return;
     try {
       res.json(await getMigrationOverview());
     } catch (error) {
@@ -3884,6 +5003,7 @@ async function registerRoutes(app2) {
   });
   app2.post("/api/admin/drive-migration/scan", requireImageflow, async (req, res) => {
     if (!requireMigrationAdmin(req, res)) return;
+    if (!migrationIntegrationsReady(res)) return;
     if (!getDriveReaderStatus().configured) {
       return res.status(400).json({ error: "GOOGLE_SERVICE_ACCOUNT_JSON is not configured on the server." });
     }
@@ -3899,6 +5019,7 @@ async function registerRoutes(app2) {
   });
   app2.post("/api/admin/drive-migration/start", requireImageflow, async (req, res) => {
     if (!requireMigrationAdmin(req, res)) return;
+    if (!migrationIntegrationsReady(res)) return;
     try {
       res.json(await startOrResume());
     } catch (error) {
@@ -3907,6 +5028,7 @@ async function registerRoutes(app2) {
   });
   app2.post("/api/admin/drive-migration/pause", requireImageflow, async (req, res) => {
     if (!requireMigrationAdmin(req, res)) return;
+    if (!migrationIntegrationsReady(res)) return;
     try {
       await pauseRun();
       res.json({ paused: true });
@@ -3916,6 +5038,7 @@ async function registerRoutes(app2) {
   });
   app2.post("/api/admin/drive-migration/retry-failed", requireImageflow, async (req, res) => {
     if (!requireMigrationAdmin(req, res)) return;
+    if (!migrationIntegrationsReady(res)) return;
     try {
       res.json({ retried: await retryFailed() });
     } catch (error) {
@@ -3924,6 +5047,7 @@ async function registerRoutes(app2) {
   });
   app2.get("/api/admin/drive-migration/items", requireImageflow, async (req, res) => {
     if (!requireMigrationAdmin(req, res)) return;
+    if (!migrationIntegrationsReady(res)) return;
     try {
       res.json(
         await listMigrationItems({
@@ -4071,6 +5195,9 @@ async function registerRoutes(app2) {
     }
   });
   app2.post("/api/check-excel-updates", requireImageflow, async (req, res) => {
+    if (!isExcelSftpIntegrationEnabled()) {
+      return sendIntegrationDisabled(res, "excel-sftp", "Excel SFTP sync is disabled");
+    }
     try {
       const syncResult = await checkForNewExcelFile();
       if (!syncResult.success) {
@@ -4102,12 +5229,163 @@ async function registerRoutes(app2) {
       });
     }
   });
-  const httpServer = createServer(app2);
-  return httpServer;
+  app2.post(
+    "/api/admin/excel-import",
+    requireImageflow,
+    acceptExcelFile,
+    async (req, res) => {
+      if (!isImageflowAdmin(req)) return res.status(403).json({ error: "Admin only" });
+      try {
+        await handleExcelImport(req, res);
+      } catch (error) {
+        console.error("[excel-import] request failed:", error);
+        res.status(500).json({ error: "Import failed", message: error?.message || String(error) });
+      }
+    }
+  );
+  app2.get("/api/admin/excel-import/history", requireImageflow, async (req, res) => {
+    if (!isImageflowAdmin(req)) return res.status(403).json({ error: "Admin only" });
+    if (!isDatabaseConfigured()) return res.json({ items: [], databaseConfigured: false });
+    try {
+      res.json({ items: await listExcelImports({ limit: 100 }), databaseConfigured: true });
+    } catch (error) {
+      console.error("[excel-import] history failed:", error);
+      res.status(500).json({ error: "History lookup failed", message: error?.message || String(error) });
+    }
+  });
+  const httpServer2 = createServer(app2);
+  return httpServer2;
+}
+
+// server/health.ts
+function unavailable(checks, missing, error) {
+  return {
+    status: "unavailable",
+    checks,
+    missing,
+    error: redactConnectionSecrets(error)
+  };
+}
+async function evaluateReadiness(probe) {
+  const configured = probe?.configured ?? isDatabaseConfigured();
+  if (!configured) {
+    return unavailable(
+      { database: "fail", objects: "skipped", session: "not_used" },
+      [],
+      "DATABASE_URL is not set"
+    );
+  }
+  const select1 = probe?.select1 ?? (async () => {
+    await getPool().query("SELECT 1");
+  });
+  try {
+    await select1();
+  } catch (err) {
+    return unavailable(
+      { database: "fail", objects: "skipped", session: "not_used" },
+      [],
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+  const missingObjects = probe?.missingObjects ?? (async () => {
+    const client = await getPool().connect();
+    try {
+      return await findMissingObjects(client, REQUIRED_OBJECTS);
+    } finally {
+      client.release();
+    }
+  });
+  try {
+    const missing = await missingObjects();
+    if (missing.length) {
+      return unavailable(
+        { database: "ok", objects: "fail", session: "not_used" },
+        missing,
+        `Missing required database objects: ${missing.join(", ")}`
+      );
+    }
+  } catch (err) {
+    return unavailable(
+      { database: "ok", objects: "fail", session: "not_used" },
+      [],
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+  return { status: "ok", checks: { database: "ok", objects: "ok", session: "not_used" }, missing: [] };
+}
+function registerHealthRoutes(app2) {
+  app2.get("/health/live", (_req, res) => {
+    res.status(200).json({ status: "ok" });
+  });
+  app2.get("/health/ready", async (_req, res) => {
+    try {
+      const body = await evaluateReadiness();
+      res.status(body.status === "ok" ? 200 : 503).json(body);
+    } catch (err) {
+      res.status(503).json(
+        unavailable(
+          { database: "fail", objects: "skipped", session: "not_used" },
+          [],
+          err instanceof Error ? err.message : String(err)
+        )
+      );
+    }
+  });
+}
+
+// server/shutdown.ts
+function resolveShutdownTimeoutMs(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1e3) return 15e3;
+  return Math.floor(n);
+}
+async function gracefulShutdown(options) {
+  const log2 = options.log ?? ((line) => console.log(line));
+  const exit = options.exit ?? ((code) => process.exit(code));
+  log2(`[shutdown] ${options.signal} received`);
+  let finished = false;
+  let timer;
+  let finish = () => {
+  };
+  const done = new Promise((resolve2) => {
+    finish = (code) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      exit(code);
+      resolve2();
+    };
+  });
+  timer = setTimeout(() => {
+    log2(`[shutdown] timed out after ${options.timeoutMs}ms`);
+    finish(1);
+  }, options.timeoutMs);
+  void (async () => {
+    try {
+      await options.stopScheduling();
+      let serverError;
+      try {
+        await options.closeServer();
+      } catch (err) {
+        serverError = err;
+      }
+      await options.closePools();
+      if (serverError) throw serverError;
+      log2("[shutdown] complete");
+      finish(0);
+    } catch (err) {
+      log2(
+        `[shutdown] failed ${redactConnectionSecrets(err instanceof Error ? err.message : String(err))}`
+      );
+      finish(1);
+    }
+  })();
+  await done;
 }
 
 // server/scheduler.ts
 import cron2 from "node-cron";
+var EXCEL_SFTP_LOCK = 874203201;
 async function runExcelUpdate(label) {
   console.log(`[Scheduler] ${label}`);
   try {
@@ -4129,6 +5407,10 @@ async function runExcelUpdate(label) {
   }
 }
 function initializeScheduler() {
+  if (!isJobEnabled("ENABLE_EXCEL_SFTP_CRON")) {
+    console.log("[cron] excelSftp disabled");
+    return;
+  }
   if (!isExcelSyncAvailable()) {
     console.warn(
       "[Scheduler] Excel SFTP sync disabled \u2014 set SFTP_HOST, SFTP_USER, and SFTP_PASSWORD. SharePoint image uploads are unaffected."
@@ -4137,7 +5419,7 @@ function initializeScheduler() {
   }
   console.log("[Scheduler] Initializing Excel SFTP update scheduler...");
   const cronExpression = "20 7 * * *";
-  cron2.schedule(cronExpression, async () => {
+  const task = cron2.schedule(cronExpression, async () => {
     const timestamp2 = (/* @__PURE__ */ new Date()).toLocaleString("en-US", {
       timeZone: "America/New_York",
       year: "numeric",
@@ -4148,18 +5430,24 @@ function initializeScheduler() {
       second: "2-digit",
       hour12: false
     });
-    await runExcelUpdate(`Running scheduled Excel SFTP update at ${timestamp2} EST/EDT`);
+    await runWithAdvisoryLock(
+      "excelSftp",
+      EXCEL_SFTP_LOCK,
+      () => runExcelUpdate(`Running scheduled Excel SFTP update at ${timestamp2} EST/EDT`)
+    );
   }, {
     timezone: "America/New_York"
   });
+  trackCron(task);
   console.log("[Scheduler] \u2713 Excel SFTP scheduler initialized (daily at 7:20 AM EST/EDT)");
-  setTimeout(async () => {
-    try {
-      await runExcelUpdate("Running initial Excel SFTP update check on server startup...");
-    } catch (error) {
-      console.error("[Scheduler] Initial update check error:", error?.message || String(error));
-    }
+  const initial = setTimeout(() => {
+    void runWithAdvisoryLock(
+      "excelSftp",
+      EXCEL_SFTP_LOCK,
+      () => runExcelUpdate("Running initial Excel SFTP update check on server startup...")
+    );
   }, 1e4);
+  trackTimeout(initial);
 }
 
 // server/activityAudit.ts
@@ -4273,7 +5561,13 @@ function clientIp(req) {
   if (raw && raw.trim()) return raw.split(",")[0].trim();
   return req.ip?.trim() || null;
 }
+function platformIngestConfigured() {
+  return Boolean(
+    process.env.PLATFORM_INGEST_URL?.trim() && (process.env.PLATFORM_AUDIT_INGEST_SECRET?.trim() || process.env.PLATFORM_INGEST_SECRET?.trim())
+  );
+}
 function httpSink() {
+  if (!isIntegrationEnabled("ENABLE_PLATFORM_INGEST", platformIngestConfigured())) return null;
   const base = process.env.PLATFORM_INGEST_URL?.trim();
   const secret = process.env.PLATFORM_AUDIT_INGEST_SECRET?.trim();
   if (!base || !secret) return null;
@@ -4441,9 +5735,14 @@ function minutes(sec) {
   if (sec === null) return "?";
   return sec < 120 ? `${sec}s` : `${Math.round(sec / 60)} min`;
 }
+function alertsEnabled() {
+  const flag = process.env.ENABLE_UPLOAD_ALERTS?.trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+  return isIntegrationEnabled("ENABLE_UPLOAD_ALERTS", Boolean(webhookUrl()));
+}
 async function postToTeams(title, lines, tone) {
   const url = webhookUrl();
-  if (!url) return;
+  if (!url || !alertsEnabled()) return;
   const text2 = `**${title}**
 
 ${lines.join("\n\n")}`;
@@ -4539,17 +5838,34 @@ async function check() {
   );
 }
 function startUploadMonitor() {
-  if (started2 || !isDatabaseConfigured()) return;
+  if (started2) return;
+  if (!isJobEnabled("ENABLE_UPLOAD_MONITOR")) {
+    console.log("[cron] uploadMonitor disabled");
+    return;
+  }
+  if (!isDatabaseConfigured()) return;
+  void startUploadMonitorLocked();
+}
+async function startUploadMonitorLocked() {
+  if (started2) return;
+  const lock = await acquireJobLock("uploadMonitor", 874203204);
+  if (!lock) return;
   started2 = true;
-  if (!webhookUrl()) {
+  if (!alertsEnabled()) {
+    console.warn("[upload-monitor] upload alerts disabled \u2014 queue warnings stay in the container log");
+  } else if (!webhookUrl()) {
     console.warn("[upload-monitor] IMAGEFLOW_ALERT_WEBHOOK not set \u2014 alerts only go to the container log");
   }
-  setInterval(() => void check(), CHECK_EVERY_MS).unref();
-  setTimeout(() => void check(), 5e3).unref();
+  const timer = setInterval(() => void check(), CHECK_EVERY_MS);
+  timer.unref();
+  trackInterval(timer);
+  const initial = setTimeout(() => void check(), 5e3);
+  initial.unref();
+  trackTimeout(initial);
 }
 
 // server/buildInfo.ts
-import fs from "fs";
+import fs2 from "fs";
 import path from "path";
 import { fileURLToPath as fileURLToPath3 } from "url";
 var cached = null;
@@ -4557,7 +5873,7 @@ function getBuildInfo() {
   if (cached) return cached;
   try {
     const dir = path.dirname(fileURLToPath3(import.meta.url));
-    const raw = JSON.parse(fs.readFileSync(path.join(dir, "BUILD_INFO.json"), "utf8"));
+    const raw = JSON.parse(fs2.readFileSync(path.join(dir, "BUILD_INFO.json"), "utf8"));
     cached = {
       sha: String(raw.gitShaShort || raw.gitSha || "unknown"),
       sourceHash: raw.sourceHash ? String(raw.sourceHash).slice(0, 12) : null,
@@ -4571,7 +5887,7 @@ function getBuildInfo() {
 
 // server/index.ts
 import path2 from "path";
-import fs2 from "fs";
+import fs3 from "fs";
 import { fileURLToPath as fileURLToPath4 } from "url";
 loadEnvFile();
 function log(message, source = "express") {
@@ -4584,6 +5900,11 @@ function log(message, source = "express") {
   console.log(`${formattedTime} [${source}] ${message}`);
 }
 var app = express();
+var trustProxy = process.env.TRUST_PROXY?.trim().toLowerCase();
+if (trustProxy !== "0" && trustProxy !== "false" && trustProxy !== "off" && trustProxy !== "no") {
+  app.set("trust proxy", 1);
+}
+registerHealthRoutes(app);
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 app.get("/health", (_req, res) => {
@@ -4601,9 +5922,6 @@ app.get("/health", (_req, res) => {
       hostSet: sftp.host,
       userSet: sftp.user,
       passwordSet: sftp.password,
-      passwordSource: sftp.passwordSource,
-      passwordLength: sftp.passwordLength,
-      passwordDollarCount: sftp.passwordDollarCount,
       port: sftp.port,
       remoteDirs: sftp.remoteDirs,
       enableFlag: sftp.enableFlag
@@ -4674,8 +5992,30 @@ app.post(
   requireAceSsoApp("imageflow"),
   createUsageRelay({ appSlug: "imageflow", getIdentity: ssoAuditIdentity })
 );
+var httpServer = null;
+var shutdownStarted = false;
+function beginShutdown(signal) {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  void gracefulShutdown({
+    signal,
+    timeoutMs: resolveShutdownTimeoutMs(process.env.SHUTDOWN_TIMEOUT_MS),
+    stopScheduling,
+    closeServer: () => new Promise((resolve2, reject) => {
+      if (!httpServer) {
+        resolve2();
+        return;
+      }
+      httpServer.close((err) => err ? reject(err) : resolve2());
+    }),
+    closePools: () => closeAllPools()
+  });
+}
+process.on("SIGTERM", () => beginShutdown("SIGTERM"));
+process.on("SIGINT", () => beginShutdown("SIGINT"));
 (async () => {
   const server = await registerRoutes(app);
+  httpServer = server;
   server.requestTimeout = 30 * 60 * 1e3;
   app.use((err, _req, res, _next) => {
     const status = err.status || err.statusCode || 500;
@@ -4696,7 +6036,7 @@ app.post(
   } else {
     const __dirname2 = path2.dirname(fileURLToPath4(import.meta.url));
     const distPath = path2.resolve(__dirname2, "public");
-    if (!fs2.existsSync(distPath)) {
+    if (!fs3.existsSync(distPath)) {
       throw new Error(
         `Could not find the build directory: ${distPath}, make sure to build the client first`
       );
@@ -4705,7 +6045,6 @@ app.post(
       express.static(distPath, {
         index: false,
         setHeaders(res, filePath) {
-          res.setHeader("Access-Control-Allow-Origin", "*");
           if (filePath.includes(`${path2.sep}assets${path2.sep}`)) {
             res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
           }
@@ -4730,9 +6069,10 @@ app.post(
     },
     () => {
       log(`serving on port ${port}`);
+      logSchemaMode();
       const sftp = getSftpEnvStatus();
       console.log(
-        `[SFTP] configured=${sftp.configured} hostSet=${sftp.host} userSet=${sftp.user} passwordSet=${sftp.password} passwordSource=${sftp.passwordSource} passwordLen=${sftp.passwordLength} dollarCount=${sftp.passwordDollarCount} port=${sftp.port} dirs=${sftp.remoteDirs} ENABLE_EXCEL_SFTP_SYNC=${sftp.enableFlag ?? "(unset)"}`
+        `[SFTP] configured=${sftp.configured} hostSet=${sftp.host} userSet=${sftp.user} passwordSet=${sftp.password} port=${sftp.port} dirs=${sftp.remoteDirs} ENABLE_EXCEL_SFTP_SYNC=${sftp.enableFlag ?? "(unset)"}`
       );
       initializeScheduler();
       startUploadWorker();

@@ -15,6 +15,7 @@ const { ensureUploadHistoryTable, ensureUploadJobsTable } = await import("../ser
 const { ensureCustomWorkOrdersTable } = await import("../server/customWorkOrders");
 const { ensurePartOverridesTable } = await import("../server/partOverrides");
 const { ensureMigrationTables } = await import("../server/driveMigration");
+const { ensureExcelImportsTable } = await import("../server/excelImports");
 const { closeAllPools, redactConnectionSecrets } = await import("../server/pgConfig");
 const { applyPgTrgm, findMissingObjects, REQUIRED_OBJECTS } = await import("../server/schemaBootstrap");
 
@@ -30,6 +31,7 @@ async function main(): Promise<void> {
   await ensureCustomWorkOrdersTable();
   await ensurePartOverridesTable();
   await ensureMigrationTables();
+  await ensureExcelImportsTable();
 
   const pool = getPool();
   await applyPgTrgm((sql) => pool.query(sql));

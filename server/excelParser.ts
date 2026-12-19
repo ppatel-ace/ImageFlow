@@ -17,9 +17,9 @@ export interface WorkOrderData {
 let cachedData: WorkOrderData[] | null = null;
 let currentFileName: string | null = null;
 
-export async function parseExcelFile(filePath: string): Promise<WorkOrderData[]> {
+export async function parseExcelFile(input: string | Buffer): Promise<WorkOrderData[]> {
   // read-excel-file v8+: use readSheet() for a flat rows[][] (default export returns sheets)
-  const rows = (await readSheet(filePath)) as any[][];
+  const rows = (await readSheet(input)) as any[][];
 
   const workOrderData: WorkOrderData[] = [];
 
@@ -98,6 +98,25 @@ export async function reloadExcelData(): Promise<{ success: boolean; fileName?: 
     return { success: true, fileName: latestFile };
   } catch (error: any) {
     console.error('Error reloading Excel data:', error);
+    return { success: false, error: error.message || String(error) };
+  }
+}
+
+/**
+ * Load an admin-uploaded workbook straight from memory. Nothing is written to
+ * attached_assets, so a later SFTP sync still wins by timestamp.
+ */
+export async function loadExcelFromBuffer(
+  buffer: Buffer,
+  fileName: string,
+): Promise<{ success: boolean; fileName?: string; rowsProcessed?: number; error?: string }> {
+  try {
+    const data = await parseExcelFile(buffer);
+    cachedData = data;
+    currentFileName = fileName;
+    return { success: true, fileName, rowsProcessed: data.length };
+  } catch (error: any) {
+    console.error('Error loading uploaded Excel data:', error);
     return { success: false, error: error.message || String(error) };
   }
 }

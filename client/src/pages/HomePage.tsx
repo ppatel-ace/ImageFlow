@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Link } from "wouter";
 import ImageUploadForm from "@/components/ImageUploadForm";
 import { startUploadRunner } from "@/lib/uploadQueue";
 import UploadHistoryPanel from "@/components/UploadHistoryPanel";
@@ -77,6 +78,15 @@ export default function HomePage() {
           </a>
 
           <div className="flex min-w-0 items-center justify-end gap-2 sm:gap-3">
+            {user?.isAdmin ? (
+              <Link
+                href="/admin/excel-import"
+                className="hidden text-sm text-primary underline sm:inline"
+                data-testid="link-excel-import"
+              >
+                Excel import
+              </Link>
+            ) : null}
             <ThemeToggle />
             {user && auth.status === "authenticated" && auth.ssoEnabled ? (
               <div className="flex items-center gap-2 sm:gap-2.5">

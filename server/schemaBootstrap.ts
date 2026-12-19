@@ -41,12 +41,18 @@ export const DRIVE_MIGRATION_OBJECTS: RequiredObject[] = [
   { kind: "index", name: "imageflow_drive_migration_items_claim_idx" },
 ];
 
+export const EXCEL_IMPORT_OBJECTS: RequiredObject[] = [
+  { kind: "table", name: "imageflow_excel_imports" },
+  { kind: "index", name: "imageflow_excel_imports_imported_at_idx" },
+];
+
 export const REQUIRED_OBJECTS: RequiredObject[] = [
   ...UPLOAD_JOBS_OBJECTS,
   ...UPLOAD_HISTORY_OBJECTS,
   ...CUSTOM_WORK_ORDER_OBJECTS,
   ...PART_OVERRIDE_OBJECTS,
   ...DRIVE_MIGRATION_OBJECTS,
+  ...EXCEL_IMPORT_OBJECTS,
 ];
 
 /** This application does not query pg_trgm and does not define trigram indexes. */

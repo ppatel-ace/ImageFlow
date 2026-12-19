@@ -9,6 +9,7 @@ import { AuthProvider, useAuth } from "@/lib/auth";
 import { AceUsageBeacon } from "@/components/AceUsageBeacon";
 import HomePage from "@/pages/HomePage";
 import DriveMigrationPage from "@/pages/DriveMigrationPage";
+import ExcelImportPage from "@/pages/ExcelImportPage";
 import LoginPage from "@/pages/LoginPage";
 import NotFound from "@/pages/not-found";
 
@@ -17,6 +18,7 @@ function Router() {
     <Switch>
       <Route path="/" component={HomePage} />
       <Route path="/admin/drive-migration" component={DriveMigrationPage} />
+      <Route path="/admin/excel-import" component={ExcelImportPage} />
       <Route component={NotFound} />
     </Switch>
   );
